@@ -1,5 +1,7 @@
 package com.hpplay.transport
 
+import com.hpplay.iap2.message.Iap2ClusterAsset
+import com.hpplay.iap2.message.Iap2ThemeAssetInfo
 import com.hpplay.iap2.message.Iap2WirelessMessages
 import com.hpplay.iap2.wire.Iap2Frame
 import com.hpplay.iap2.wire.Iap2Parameter
@@ -32,6 +34,37 @@ class Iap2WirelessControlClientTest {
                 "61626263630000080005312e3000",
             frame.encodedFrame().hex(),
         )
+    }
+
+    @Test
+    fun carPlayStartSessionCarriesClusterAssetAndMutualAuth() {
+        val theme = Iap2ThemeAssetInfo.parse("44C9FA31EC:986:19.0")
+        assertEquals("19.0", theme?.sdkVersion)
+        assertEquals(Iap2ClusterAsset("44C9FA31EC", 986), theme?.clusterAsset)
+        assertNull(Iap2ThemeAssetInfo.parse("44C9FA31EC:soon:19.0"))
+
+        val frame = Iap2WirelessControlClient.carPlayStartSession(
+            Iap2WirelessCarPlayEndpoint(
+                ssid = "LIVI",
+                passphrase = "secret123",
+                channel = 36,
+                security = Iap2WirelessSecurity.WPA3_TRANSITION,
+                ipAddresses = listOf("192.168.2.1"),
+                airPlayPort = 49152,
+                deviceIdentifier = "dev-1",
+                publicKey = "aabbcc",
+                sourceVersion = "1.0",
+                sdkVersion = theme?.sdkVersion,
+                clusterAsset = theme?.clusterAsset,
+                mutualAuth = true,
+            ),
+        )
+        val params = parameters(frame.payload)
+        assertEquals("19.0\u0000", params.single { it.id == 6 }.payload.decodeToString())
+        val asset = parameters(params.single { it.id == 7 }.payload)
+        assertEquals("44C9FA31EC\u0000", asset.single { it.id == 0 }.payload.decodeToString())
+        assertArrayEquals(byteArrayOf(0, 0, 3, 0xda.toByte()), asset.single { it.id == 1 }.payload)
+        assertArrayEquals(byteArrayOf(1), params.single { it.id == 8 }.payload)
     }
 
     @Test
@@ -113,6 +146,91 @@ class Iap2WirelessControlClientTest {
         assertArrayEquals(byteArrayOf(0, 0), hid.single { it.id == 0 }.payload)
         assertEquals("Media Playback Remote\u0000", hid.single { it.id == 1 }.payload.decodeToString())
         assertArrayEquals(byteArrayOf(1), hid.single { it.id == 2 }.payload)
+    }
+
+    @Test
+    fun identificationInformationAcceptsThemeAssetIdentifier() {
+        val themeAssetIdentifier = "44C9FA31EC:985:19.0"
+        val wirelessConfig = Iap2IdentificationConfig(
+            name = "LIVI",
+            modelIdentifier = "LIVI",
+            manufacturer = "LIVI",
+            serialNumber = "0123456",
+            firmwareVersion = "1.0.0",
+            hardwareVersion = "1.0",
+            carPlayUsbInterfaceNumber = 0,
+            wireless = Iap2WirelessIdentification(
+                bluetoothMac = "AA:BB:CC:DD:EE:FF",
+                ssid = "LIVI",
+            ),
+            themeAssetIdentifier = themeAssetIdentifier,
+        )
+        val wiredConfig = Iap2IdentificationConfig(
+            name = "wired",
+            modelIdentifier = "wired",
+            manufacturer = "test",
+            serialNumber = "1",
+            firmwareVersion = "1.0",
+            hardwareVersion = "1.0",
+            carPlayUsbInterfaceNumber = 4,
+            themeAssetIdentifier = themeAssetIdentifier,
+        )
+
+        val cases: List<Pair<Iap2IdentificationConfig, Int>> = listOf(
+            wirelessConfig to 24,
+            wiredConfig to 16,
+        )
+        for ((config, groupId) in cases) {
+            val parameters = parameters(
+                Iap2IdentificationClient.identificationInformation(config).payload,
+            )
+            val group = parameters(parameters.single { it.id == groupId }.payload)
+            assertEquals(
+                "$themeAssetIdentifier\u0000",
+                group.single { it.id == 6 }.payload.decodeToString(),
+            )
+        }
+    }
+
+    @Test
+    fun identificationInformationAdvertisesSupportsThemeAssetsOnBothTransports() {
+        // iOS 26.1 parseTransportComponent only sets the vehicle's supportsThemeAssets flag when the
+        // transport component carries both sub-param 4 (supports CarPlay) and sub-param 5 as void.
+        val wirelessConfig = Iap2IdentificationConfig(
+            name = "Hplay",
+            modelIdentifier = "Hplay",
+            manufacturer = "Hplay",
+            serialNumber = "Hplay",
+            firmwareVersion = "1.0.0",
+            hardwareVersion = "1.0",
+            carPlayUsbInterfaceNumber = 3,
+            wireless = Iap2WirelessIdentification(
+                bluetoothMac = "AA:BB:CC:DD:EE:FF",
+                ssid = "Hplay",
+            ),
+            themeAssetIdentifier = "44C9FA31EC:985:19.0",
+        )
+        val wiredConfig = Iap2IdentificationConfig(
+            name = "Hplay",
+            modelIdentifier = "Hplay",
+            manufacturer = "Hplay",
+            serialNumber = "Hplay",
+            firmwareVersion = "1.0.0",
+            hardwareVersion = "1.0",
+            carPlayUsbInterfaceNumber = 3,
+            themeAssetIdentifier = "44C9FA31EC:985:19.0",
+        )
+
+        for ((config, groupId) in listOf(wirelessConfig to 24, wiredConfig to 16)) {
+            val group = parameters(
+                parameters(Iap2IdentificationClient.identificationInformation(config).payload)
+                    .single { it.id == groupId }
+                    .payload,
+            )
+            val voidIds = group.filter { it.payload.isEmpty() }.map { it.id }.toSet()
+            assertTrue("transport group $groupId must keep sub-param 4 void", 4 in voidIds)
+            assertTrue("transport group $groupId must send sub-param 5 void", 5 in voidIds)
+        }
     }
 
     @Test

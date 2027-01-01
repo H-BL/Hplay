@@ -50,6 +50,25 @@ data class Iap2ClusterAsset(
     }
 }
 
+/** Parses the "<assetID>:<version>:<sdkVersion>" theme identifier into 0x4301 fields. */
+data class Iap2ThemeAssetInfo(
+    val sdkVersion: String,
+    val clusterAsset: Iap2ClusterAsset,
+) {
+    companion object {
+        fun parse(identifier: String?): Iap2ThemeAssetInfo? {
+            val value = identifier?.trim() ?: return null
+            val parts = value.split(':')
+            if (parts.size != 3) return null
+            val assetId = parts[0].trim()
+            val version = parts[1].trim().toLongOrNull() ?: return null
+            val sdkVersion = parts[2].trim()
+            if (assetId.isEmpty() || sdkVersion.isEmpty() || version !in 0..0xffff_ffffL) return null
+            return Iap2ThemeAssetInfo(sdkVersion, Iap2ClusterAsset(assetId, version))
+        }
+    }
+}
+
 /** Typed codec for the high-value CarPlay endpoints. */
 object Iap2CarPlayMessages {
     fun startSession(

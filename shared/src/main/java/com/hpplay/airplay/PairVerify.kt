@@ -1,5 +1,9 @@
 package com.hpplay.airplay
 
+import org.bouncycastle.crypto.digests.SHA256Digest
+import org.bouncycastle.crypto.macs.HMac
+import org.bouncycastle.crypto.params.KeyParameter
+
 /**
  * CarPlay pair-verify responder (accessory/server side).
  *
@@ -20,23 +24,48 @@ class PairVerify(
     private var verified = false
     private var controllerId: String? = null
 
+    private val transcript = java.io.ByteArrayOutputStream()
+
     val isVerified: Boolean get() = verified
     val verifiedControllerId: String? get() = controllerId
     val controlKeys: ControlKeys? get() = keys
     val shared: ByteArray? get() = sharedSecret
 
+    /** MFi4 pairing-transcript binding proofs (KT1 expected from the phone, KT2 returned by us). */
+    fun transcriptProofs(): Pair<ByteArray, ByteArray>? {
+        if (!verified) return null
+        val shared = sharedSecret ?: return null
+        val bytes = transcript.toByteArray()
+        return proof(shared, bytes, "MFi4-KT1-Salt", "MFi4-KT1-Info") to
+            proof(shared, bytes, "MFi4-KT2-Salt", "MFi4-KT2-Info")
+    }
+
+    private fun proof(shared: ByteArray, bytes: ByteArray, salt: String, info: String): ByteArray {
+        val key = AirPlayCrypto.hkdfSha512(shared, salt.asciiBytes(), info.asciiBytes())
+        val mac = HMac(SHA256Digest())
+        mac.init(KeyParameter(key))
+        mac.update(bytes, 0, bytes.size)
+        return ByteArray(32).also { mac.doFinal(it, 0) }
+    }
+
     fun handle(body: ByteArray): ByteArray {
         val tlv = Tlv8Codec.decode(body)
         val state = tlv[TYPE_STATE]?.firstOrNull()?.toInt()?.and(0xff)
-        return try {
+        if (state == 1) transcript.reset()
+        val reply = try {
             when (state) {
                 1 -> m2(tlv)
                 3 -> m4(tlv)
-                else -> err(state ?: 0)
+                else -> null
             }
         } catch (_: Exception) {
-            err(state ?: 0)
+            null
         }
+        if (reply == null) return err(state ?: 0)
+        // LIVI only extends the transcript with messages it answered successfully.
+        transcript.write(body)
+        transcript.write(reply)
+        return reply
     }
 
     private fun m2(tlv: Map<Int, ByteArray>): ByteArray {

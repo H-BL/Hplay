@@ -73,6 +73,62 @@ class CarPlayMediaEngineTest {
     }
 
     @Test
+    fun oldSessionTeardownAndCloseCannotStopReplacementScreens() {
+        val stopped = mutableListOf<Int>()
+        val engine = CarPlayMediaEngine(object : MediaSink {
+            override fun onScreenStreamActive(type: Int, active: Boolean) {
+                if (!active) stopped += type
+            }
+        })
+        val old = testSession()
+        val replacement = testSession()
+        try {
+            for (session in listOf(old, replacement)) {
+                session.pairVerify.javaClass.getDeclaredField("sharedSecret").apply {
+                    isAccessible = true
+                    set(session.pairVerify, ByteArray(32) { it.toByte() })
+                }
+                for (type in listOf(110, 111)) {
+                    checkNotNull(engine.onScreen(session, type, mapOf("streamConnectionID" to type.toLong())))
+                }
+            }
+            stopped.clear()
+            engine.onTeardown(old, 110)
+            engine.onSessionClosed(old)
+            assertTrue(stopped.isEmpty())
+            engine.onSessionClosed(replacement)
+            assertEquals(listOf(110, 111), stopped.sorted())
+        } finally {
+            engine.onSessionClosed(old)
+            engine.onSessionClosed(replacement)
+            old.close()
+            replacement.close()
+        }
+    }
+
+    @Test
+    fun delayedUltraCloseKeepsNewUiSyncAndVehicleLanes() {
+        val runtime = com.hpplay.ultra.UltraThemeRuntime(AirPlayThemeConfig())
+        val old = Any()
+        val next = Any()
+        val send: (ByteArray) -> Boolean = { true }
+        try {
+            runtime.bindChannel(old, null, old) { false }
+            runtime.bindChannel(next, null, next, send)
+            runtime.bindChannel(next, com.hpplay.ultra.UltraVehicleState.LANE_NORMAL, Any(), send)
+            runtime.releaseChannels(old)
+            assertTrue(runtime.uiSync.sender === send)
+            assertEquals(listOf(com.hpplay.ultra.UltraVehicleState.LANE_NORMAL), runtime.vehicleState.diagnostics()["senders"])
+            assertTrue(runtime.receiveChannel(null, old, byteArrayOf(1)).isEmpty())
+            runtime.releaseChannels(next)
+            assertEquals(null, runtime.uiSync.sender)
+            assertEquals(emptyList<String>(), runtime.vehicleState.diagnostics()["senders"])
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
     fun microphoneFollowsTheInputFlagAndThePhonesListeningPort() {
         val input = mapOf<String, Any?>("input" to true, "audioType" to "default", "dataPort" to 12345)
         assertEquals(12345, requestedMicrophonePort(true, 100, input))
@@ -272,7 +328,26 @@ class CarPlayMediaEngineTest {
     }
 
 
-    private fun testSession(socket: Socket = Socket()): AirPlaySession = AirPlaySession(
+    @Test fun ordinaryMainRequiresIndependentFullClusterGeometryAndDecode() {
+        val s = testSession(cluster = AirPlayDisplayConfig(1920, 720))
+        try {
+            val size = AirPlayWindowSize(1920, 720)
+            assertEquals(false, s.fullClusterOutput(size))
+            s.clusterViewArea = ScreenViewArea(size, 0, 0, AirPlayWindowSize(1280, 480))
+            assertEquals(false, s.fullClusterOutput(size))
+            s.clusterViewArea = ScreenViewArea(size, 0, 0, size)
+            assertEquals(false, s.fullClusterOutput(null))
+            assertEquals(false, s.fullClusterOutput(AirPlayWindowSize(1920, 1080)))
+            assertEquals(true, s.fullClusterOutput(size))
+            assertEquals(false, s.ultraFeaturesReady)
+            s.recordScreenInput(110)
+            assertTrue(s.inputDiagnostics().contains("clusterInputAgeMs=null"))
+            s.recordScreenInput(111)
+            assertEquals(false, s.inputDiagnostics().contains("=null"))
+        } finally { s.close() }
+    }
+
+    private fun testSession(socket: Socket = Socket(), cluster: AirPlayDisplayConfig? = null): AirPlaySession = AirPlaySession(
         socket = socket,
         config = AirPlayConfig(
             deviceName = "test",
@@ -280,6 +355,7 @@ class CarPlayMediaEngineTest {
             btMac = "02:00:00:00:00:01",
             sourceVersion = "1.0",
             main = AirPlayDisplayConfig(widthPixels = 800, heightPixels = 480),
+            cluster = cluster,
         ),
         identity = AirPlayIdentity.generate(),
         pairings = PairingStore(),

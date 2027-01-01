@@ -2,26 +2,40 @@ package com.hpplay.rail
 
 import android.app.AlertDialog
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.ShapeDrawable
+import android.graphics.drawable.StateListDrawable
+import android.graphics.drawable.shapes.PathShape
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
-import android.widget.Space
 import android.widget.TextView
 import com.hpplay.SettingsPalette
+import com.hpplay.cluster.ClusterClimate
+import com.hpplay.cluster.HvacCommand
+import com.hpplay.cluster.SgmwClimateService
 import com.hpplay.host.R
-import com.hpplay.lingfans.LingFansClient
-import com.hpplay.lingfans.LingFansReading
+import com.hpplay.cluster.CabinCommand
+import com.hpplay.cluster.CabinPreset
+import com.hpplay.cluster.CabinSetting
+import com.hpplay.cluster.ClusterMediaFeed
+import com.hpplay.cluster.ClusterTelemetrySnapshot
+import com.hpplay.cluster.SgmwCabinService
+import com.hpplay.cluster.WulingHubClusterTelemetrySource
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -39,47 +53,28 @@ class StatusRailView(
     private val edge: StatusRailEdge,
     private val contentScale: Float = 1f,
     private val slim: Boolean = false,
+    private val climateService: SgmwClimateService? = null,
 ) : LinearLayout(context) {
+    private val oem = climateService ?: com.hpplay.cluster.SgmwClimateReader(context.applicationContext)
+
+    private val cabin = oem as? SgmwCabinService
+    private val hub = WulingHubClusterTelemetrySource(timeoutMs = 250)
+    private var vehicle = ClusterTelemetrySnapshot()
+    private var generation = 0L
+    private var panelBody: FrameLayout? = null
+    private var vehiclePage = false
+    private var vehicleSummary: VehicleOverviewView? = null
+    private var carLayers: F510CarLayers? = null
+    private var layersRequested = false
+    private var driveSummary: TextView? = null
+    private val settingChips = linkedMapOf<CabinSetting, TextView>()
+    private val presetChips = linkedMapOf<CabinPreset, TextView>()
 
     private companion object {
-        /** 上一次成功读取到的车辆数据，进程内共享：新建状态条时先画它，避免首帧出现占位样式。 */
-        @Volatile
-        var cachedReadings: Map<String, LingFansReading> = emptyMap()
-
-        @Volatile
-        var cachedSentry: Boolean? = null
-
-        // Semantic colours share both themes; surfaces/text come from the instance palette.
-        const val AMBER_C = 0xFFFFB454.toInt()
         const val AMBER = 0xFFFFB454.toInt()
-        const val GREEN = 0xFF3DDC97.toInt()
         const val RED = 0xFFFF6B5E.toInt()
         const val REFRESH_MS = 1000L
-
-        val DRIVE_MODES = listOf(
-            "standard" to "标准",
-            "economy" to "经济",
-            "sport" to "运动",
-            "economyPlus" to "经济+",
-        )
-        val SCENE_MODES = listOf("off" to "关闭", "rest" to "休息", "camp" to "露营")
-
-        val KEYS = listOf(
-            "battery.soc", "battery.availableEnergy", "battery.power",
-            "charging.active", "charging.stateName", "charging.remainingMinutes",
-            "vehicle.gearName", "vehicle.parking", "vehicle.speed", "vehicle.remainingRange",
-            "location.speed", "display.nightMode",
-            "body.doorsOpen", "body.doorSummary",
-            "body.door.driver", "body.door.passenger", "body.door.rearLeft",
-            "body.door.rearRight", "body.door.tailgate",
-            "drive.modeName", "drive.modeCode",
-            "scene.stateName", "scene.modeCode", "scene.active",
-            "hvac.power", "hvac.temperature", "hvac.fanSpeed", "hvac.ac", "hvac.auto", "hvac.recirculation",
-            "light.fog",
-            "seat.driver.heat", "seat.passenger.heat", "seat.rearLeft.heat", "seat.rearRight.heat",
-            "seat.driver.vent", "seat.passenger.vent",
-            "trip.distance", "system.temperatureCelsius", "media.title",
-        )
+        val DIRECTIONS = listOf("吹面", "吹脚", "面和脚", "脚和风挡")
     }
 
     private val horizontal = StatusRailSettings.isHorizontal(edge)
@@ -234,47 +229,26 @@ class StatusRailView(
 
     private var running = false
     private var refreshing = false
-    private var moving = false
-    private var currentTemp: Double? = null
-
-    // The desktop accepts HVAC writes (SENT) but echoes no state back, so the panel keeps its own
-    // value for a short while instead of snapping back to `--`.
-    private var optTemp: Double? = null
-    private var optTempAt = 0L
-    private var optFan: Int? = null
-    private var optFanAt = 0L
-    private var optAc: Boolean? = null
-    private var optAcAt = 0L
-    private var optRecirc: Boolean? = null
-    private var optRecircAt = 0L
-    private var optDriveCode: String? = null
-    private var optDriveAt = 0L
-    private var optSceneCode: String? = null
-    private var optSceneAt = 0L
-    private var optFrontDefrost: Boolean? = null
-    private var optFrontDefrostAt = 0L
-    private var optRearDefrost: Boolean? = null
-    private var optRearDefrostAt = 0L
-    private var optDirection: Int? = null
-    private var optDirectionAt = 0L
+    private var climate: com.hpplay.cluster.ClusterClimate? = null
+    private val hvacSteps = HvacSteps()
     private var chipFrontDefrost: TextView? = null
-    private var chipRearDefrost: TextView? = null
     private val chipDirections = ArrayList<TextView>()
 
-
-    private fun fresh(at: Long) = at > 0L && System.currentTimeMillis() - at < 30 * 60 * 1000L
-
+    private var climateTitle: TextView? = null
     private var tempValue: TextView? = null
     private var fanValue: TextView? = null
     private var chipPower: TextView? = null
     private var actionStatus: TextView? = null
-    private var chipAuto: TextView? = null
     private var chipRecirc: TextView? = null
     private var chipAc: TextView? = null
-    private val fanDots = ArrayList<View>()
-    private val seatCards = LinkedHashMap<String, TextView>()
-    private val driveButtons = LinkedHashMap<String, TextView>()
-    private val sceneButtons = LinkedHashMap<String, TextView>()
+    private var chipAuto: TextView? = null
+    private var chipRearDefrost: TextView? = null
+    private val fanLevels = ArrayList<TextView>()
+    private val parkedKeys = ArrayList<TextView>()
+    private var panelScale = 1f
+    private var feedbackUntil = 0L
+    private val panelWarning get() = if (nightBand) AMBER else 0xFF9A4900.toInt()
+    private val panelAccent get() = if (nightBand) cAccent else shade(cAccent, 0.78f)
 
     private val poll = object : Runnable {
         override fun run() {
@@ -475,9 +449,8 @@ class StatusRailView(
         "doors" -> "车门"
         "sentry" -> "哨兵"
         "power" -> "功率"
-        "temp" -> "车温"
+        "charging" -> "充电状态"
         "trip" -> "里程"
-        "location" -> "定位"
         "media" -> "媒体"
         else -> ""
     }
@@ -520,18 +493,12 @@ class StatusRailView(
             layoutParams = FrameLayout.LayoutParams(d(if (slim) 18 else 26), d(if (slim) 18 else 26), Gravity.CENTER)
         })
         if (slim) visibility = View.GONE
-        setOnClickListener {
-            when (id) {
-                "ac" -> showAcPanel()
-                "fog" -> toggleFog()
-                "tailgate" -> confirmTailgate()
-                else -> showPanel()
-            }
-        }
+        contentDescription = if (id == "fog") "灯光状态与设置" else "车门状态"
+        setOnClickListener { showPanel() }
         }
     }
 
-    /** Drive mode / scene as a pill that shows the current state and cycles on tap. */
+    /** 点击只打开面板，不循环切换车辆模式。 */
     private fun buildModeControl(kind: String): View = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -549,10 +516,10 @@ class StatusRailView(
         }
         if (kind == "drive") driveLabel = label else sceneLabel = label
         addView(label)
-        setOnClickListener { if (kind == "drive") cycleDriveMode() else cycleSceneMode() }
+        setOnClickListener { showPanel() }
     }
 
-    /** Climate control doubles as its own readout: on/off, cooling or heating, setpoint, fan level. */
+    /** 电源、压缩机、目标温度和风量独立显示，不从 A/C 开关推断制热。 */
     private fun buildAcControl(): View = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -602,11 +569,9 @@ class StatusRailView(
         }
         val id = controls.entries.firstOrNull { it.value === view }?.key ?: return
         val on = when (id) {
-            "ac" -> optimisticOn(
-                "ac",
-                bool(lastReadings, "hvac.power") == true || bool(lastReadings, "hvac.ac") == true,
-            )
-            "fog" -> optimisticOn("fog", number(lastReadings, "light.fog") == 2.0)
+            "ac" -> climate?.hvacOn == true
+            "fog" -> vehicle.rearFogOn == true || vehicle.frontFogOn == true
+            "tailgate" -> vehicle.tailgateOpen == true
             else -> false
         }
         view.background = controlBackground(on)
@@ -638,453 +603,411 @@ class StatusRailView(
 
     // ------------------------------------------------------------------ expand panel
 
-    private fun showPanel() {
-        if (panel?.isShowing == true) {
-            panel?.dismiss()
-            return
-        }
-        showPopup(buildPanel())
-    }
+    private fun showPanel() = openPanel(expandButton, true)
+    private fun showAcPanel() = openClimate(controls["ac"] ?: expandButton)
 
-    /** The dedicated climate button opens this smaller panel instead of toggling power blindly. */
-    private fun showAcPanel() {
-        if (panel?.isShowing == true) {
-            panel?.dismiss()
-            return
-        }
-        showPopup(buildAcPanel(), controls["ac"] ?: expandButton)
-    }
+    /** 全屏车控不占用投影视区，切换两个页面不重建 CarPlay 会话。 */
+    internal fun openClimate(anchor: View) = openPanel(anchor, false)
 
-    /** Dedicated climate panel: temperature, fan level, AUTO / recirculation / A/C and power. */
-    private fun buildAcPanel(): View {
-        val root = LinearLayout(context).apply {
-            orientation = VERTICAL
-            // Wide card, narrower content column: the extra width becomes breathing room on both
-            // sides instead of stretching every control.
-            layoutParams = LinearLayout.LayoutParams(d(920), WRAP_CONTENT)
-            setPadding(d(150), d(26), d(150), d(16))
-            background = panelBackground()
-        }
+    internal fun openVehicle(anchor: View, onClose: () -> Unit) = openPanel(anchor, true, onClose)
 
-        root.addView(TextView(context).apply {
-            text = "空调"
-            textSize = sf(20f)
-            setTextColor(cText)
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            includeFontPadding = false
-        })
-        root.addView(
-            panelLabel("温度"),
-            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(14) },
-        )
-
-        // Temperature: one big figure flanked by two generous steppers.
-        val tempRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, d(12), 0, d(6))
-        }
-        tempRow.addView(bigStep("−") { adjustTemperature(-0.5) })
-        tempValue = TextView(context).apply {
-            textSize = sf(64f)
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            setTextColor(cText)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            isSingleLine = true
-            text = currentTemp?.let { format(it, 1) } ?: "--"
-        }
-        tempRow.addView(
-            tempValue,
-            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = d(18); marginEnd = d(18) },
-        )
-        tempRow.addView(bigStep("+") { adjustTemperature(0.5) })
-        root.addView(tempRow)
-
-        root.addView(panelDividerLine())
-
-        // Fan: steppers plus the nine levels, all comfortably tappable.
-        val fanHead = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        fanHead.addView(panelLabel("风速"))
-        fanValue = TextView(context).apply {
-            textSize = sf(30f)
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            setTextColor(cText)
-            includeFontPadding = false
-            text = "--"
-        }
-        fanHead.addView(fanValue, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = d(14) })
-        fanHead.addView(TextView(context).apply {
-            text = "/9"
-            textSize = sf(16f)
-            setTextColor(cDim)
-            includeFontPadding = false
-        })
-        root.addView(fanHead, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(14) })
-
-        val fanRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, d(10), 0, 0)
-        }
-        fanRow.addView(stepButton("−", 76) { changeFan(-1) })
-        val dots = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        fanDots.clear()
-        repeat(9) { index ->
-            val dot = View(context).apply {
-                background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(cChipBg) }
-                isClickable = true
-                setOnClickListener { setFanLevel(index + 1) }
-            }
-            fanDots.add(dot)
-            dots.addView(dot, LinearLayout.LayoutParams(0, d(26), 1f).apply { marginEnd = d(8) })
-        }
-        fanRow.addView(dots, LinearLayout.LayoutParams(0, d(48), 1f).apply { marginStart = d(14); marginEnd = d(14) })
-        fanRow.addView(stepButton("+", 76) { changeFan(1) })
-        root.addView(fanRow)
-
-        root.addView(panelDividerLine())
-
-        // Switches: large, evenly sized, two rows.
-        val toggles = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            setPadding(0, d(12), 0, 0)
-        }
-        chipAuto = wideChip("AUTO") { toggleAuto() }
-        chipRecirc = wideChip("循环 --") { toggleRecirculation() }
-        chipAc = wideChip("A/C") { toggleAcSwitch() }
-        toggles.addView(chipAuto, wideParams(first = true))
-        toggles.addView(chipRecirc, wideParams())
-        toggles.addView(chipAc, wideParams())
-        root.addView(toggles)
-
-        val defrost = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            setPadding(0, d(10), 0, 0)
-        }
-        chipFrontDefrost = wideChip("前除霜") { toggleDefrost(front = true) }
-        chipRearDefrost = wideChip("后除霜") { toggleDefrost(front = false) }
-        defrost.addView(chipFrontDefrost, wideParams(first = true))
-        defrost.addView(chipRearDefrost, wideParams())
-        root.addView(defrost)
-
-        val dirRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, d(14), 0, 0)
-        }
-        dirRow.addView(panelLabel("风向"))
-        chipDirections.clear()
-        listOf("上", "中", "下", "脚").forEachIndexed { index, label ->
-            val chip = wideChip(label) { setFanDirection(index + 1) }
-            chipDirections.add(chip)
-            dirRow.addView(
-                chip,
-                LinearLayout.LayoutParams(0, d(64), 1f).apply { marginStart = d(10) },
-            )
-        }
-        root.addView(dirRow)
-
-        chipPower = TextView(context).apply {
-            text = "空调开关"
-            textSize = sf(20f)
-            setTextColor(cText)
-            gravity = Gravity.CENTER
-            isSingleLine = true
-            background = GradientDrawable().apply {
-                cornerRadius = d(18).toFloat()
-                setColor(cChipBg)
-            }
+    private fun openPanel(anchor: View, vehicleFirst: Boolean, onClose: (() -> Unit)? = null) {
+        if (panel?.isShowing == true || !anchor.isAttachedToWindow) return
+        val standalone = edge == StatusRailEdge.OFF
+        if (standalone) start()
+        // The rail and the full-screen gesture use different density factors. Fit both pages
+        // to the visible window instead, using one 1280 × 720 coordinate system for type and hits.
+        val window = anchor.rootView
+        val visible = Rect().also { window.getWindowVisibleDisplayFrame(it) }
+        val w = minOf(window.width, visible.width().takeIf { it > 0 } ?: window.width)
+        val h = minOf(window.height, visible.height().takeIf { it > 0 } ?: window.height)
+        panelScale = minOf(w / 1280f, h / 720f)
+        val body = FrameLayout(context).apply {
             isClickable = true
+            background = panelBackground().apply { cornerRadius = p(30).toFloat() }
+        }
+        panelBody = body
+        val content = FrameLayout(context).apply {
+            setBackgroundColor(0x78030A14)
+            setOnClickListener { panel?.dismiss() }
+            addView(body, FrameLayout.LayoutParams(p(1120), p(632), Gravity.CENTER))
+        }
+        val popup = PopupWindow(content, MATCH_PARENT, MATCH_PARENT, true).apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+        }
+        panel = popup
+        popup.setOnDismissListener {
+            if (panel === popup) {
+                clearPanel()
+                if (standalone) stop()
+                onClose?.invoke()
+            }
+        }
+        switchPanel(vehicleFirst)
+        popup.showAtLocation(anchor, Gravity.CENTER, 0, 0)
+    }
+
+    private fun clearPanel() {
+        ++hvacRequest
+        hvacSteps.reset()
+        panel = null
+        panelBody = null
+        actionStatus = null
+        vehiclePage = false
+        parkedKeys.clear()
+        fanLevels.clear()
+        chipDirections.clear()
+        settingChips.clear()
+        presetChips.clear()
+        climateTitle = null; tempValue = null; fanValue = null
+        chipPower = null; chipAc = null; chipAuto = null; chipRecirc = null
+        chipFrontDefrost = null; chipRearDefrost = null
+        driveSummary = null; vehicleSummary = null
+    }
+
+    private fun switchPanel(vehicleFirst: Boolean) {
+        val body = panelBody ?: return
+        vehiclePage = vehicleFirst
+        ++hvacRequest
+        hvacSteps.reset()
+        feedbackUntil = 0L
+        climate = oem.current()
+        body.removeAllViews()
+        val next = if (vehicleFirst) buildPanel() else buildAcPanel()
+        body.addView(next, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        if (vehicleFirst) renderVehiclePanel() else renderClimatePanel()
+    }
+
+    private fun p(units: Int) = (units * panelScale + 0.5f).toInt()
+
+    private fun panelColumn() = LinearLayout(context).apply {
+        orientation = VERTICAL
+        setPadding(p(32), p(20), p(32), p(16))
+    }
+
+    private fun LinearLayout.row(height: Int, gap: Int = 0) = LinearLayout(context).also { row ->
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.isBaselineAligned = false
+        addView(row, LinearLayout.LayoutParams(MATCH_PARENT, p(height)).apply { topMargin = p(gap) })
+    }
+
+    private fun LinearLayout.cell(view: View?, width: Int = 0, gap: Int = 12) {
+        addView(view, LinearLayout.LayoutParams(p(width), MATCH_PARENT, if (width == 0) 1f else 0f).apply {
+            if (childCount > 0) marginStart = p(gap)
+        })
+    }
+
+    private fun panelText(label: String, size: Int, color: Int = cText) = TextView(context).apply {
+        text = label
+        setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size * panelScale)
+        setTextColor(color)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        includeFontPadding = false
+        gravity = Gravity.CENTER_VERTICAL
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun panelKey(label: String, size: Int = 21, primary: Boolean = false, click: () -> Unit) =
+        panelText(label, size).apply {
+            gravity = Gravity.CENTER
             isFocusable = true
-            pressFeedback(this)
-            setOnClickListener { toggleAc() }
+            val selected = intArrayOf(android.R.attr.state_selected)
+            val normal = intArrayOf()
+            val ink = if (nightBand) cOnIcon else android.graphics.Color.WHITE
+            setTextColor(ColorStateList(arrayOf(selected, normal), intArrayOf(ink, cText)))
+            fun face(active: Boolean) = GradientDrawable().apply {
+                cornerRadius = p(if (primary) 22 else 16).toFloat()
+                setColor(when {
+                    active -> panelAccent
+                    primary -> accentSoft(0x18)
+                    else -> cChipBg
+                })
+                if (!active && primary) setStroke(p(2), accentStroke())
+            }
+            val states = StateListDrawable().apply {
+                addState(selected, face(true))
+                addState(normal, face(false))
+            }
+            background = RippleDrawable(ColorStateList.valueOf(accentSoft(0x58)), states, null)
+            setOnClickListener { click() }
         }
-        root.addView(
-            chipPower,
-            LinearLayout.LayoutParams(MATCH_PARENT, d(76)).apply { topMargin = d(16) },
-        )
 
-        actionStatus = TextView(context).apply {
-            text = ""
-            textSize = sf(14f)
-            setTextColor(cDim)
-            includeFontPadding = false
+    private fun climateKey(label: String, size: Int = 21, primary: Boolean = false, click: () -> Unit): TextView {
+        val key = panelKey(label, size, primary) { if (climateReady()) click() }
+        parkedKeys.add(key)
+        return key
+    }
+
+    /** Same seated figure for the four outlets. The windscreen arrow is not front defrost. */
+    private fun climateSymbol(direction: Int? = null): ShapeDrawable {
+        val path = Path().apply {
+            if (direction == null) {
+                addArc(5f, 6f, 43f, 44f, -52f, 284f)
+                moveTo(24f, 3f); lineTo(24f, 22f)
+            } else {
+                addCircle(36f, 8f, 5f, Path.Direction.CW)
+                moveTo(35f, 18f); lineTo(32f, 31f); lineTo(19f, 31f); lineTo(13f, 44f)
+                if (direction == 1 || direction == 3) {
+                    moveTo(3f, 15f); lineTo(24f, 15f)
+                    moveTo(18f, 9f); lineTo(24f, 15f); lineTo(18f, 21f)
+                }
+                if (direction != 1) {
+                    moveTo(3f, 26f); lineTo(12f, 34f)
+                    moveTo(4f, 35f); lineTo(12f, 34f); lineTo(12f, 26f)
+                }
+                if (direction == 4) {
+                    moveTo(3f, 18f); lineTo(10f, 3f)
+                    moveTo(20f, 22f); lineTo(20f, 6f)
+                    moveTo(15f, 12f); lineTo(20f, 6f); lineTo(25f, 12f)
+                }
+            }
         }
-        root.addView(actionStatus, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(12) })
-        root.addView(View(context).apply { background = edgeGlow() },
-            LinearLayout.LayoutParams(MATCH_PARENT, d(3)).apply {
-                marginStart = d(150); marginEnd = d(150); topMargin = d(14)
-            })
+        return ShapeDrawable(PathShape(path, 48f, 48f)).apply {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = if (direction == null) 4f else 3.5f
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.strokeJoin = Paint.Join.ROUND
+        }
+    }
+
+    private fun TextView.symbol(icon: android.graphics.drawable.Drawable, size: Int) {
+        icon.setBounds(0, 0, p(size), p(size))
+        icon.setTintList(textColors)
+        setCompoundDrawables(null, icon, null, null)
+        setPadding(0, p(if (size == 46) 18 else 10), 0, p(5))
+        compoundDrawablePadding = p(5)
+    }
+
+    private fun buildAcPanel(): View {
+        parkedKeys.clear()
+        val root = panelColumn()
+        val heading = root.row(56)
+        heading.cell(panelText("原车空调", 29).apply { typeface = Typeface.DEFAULT_BOLD }, 136)
+        climateTitle = panelText("", 18)
+        heading.cell(climateTitle)
+        heading.cell(panelKey("车控  ›") { switchPanel(true) }, 138)
+        heading.cell(panelKey("×", 32) { panel?.dismiss() }.apply { contentDescription = "关闭面板" }, 62)
+
+        val mainRow = root.row(144, 18)
+        chipPower = climateKey("空调电源", 24, primary = true) { toggleAc() }.apply {
+            symbol(climateSymbol(), 46)
+        }
+        chipAc = climateKey("A/C", 24) {
+            val current = oem.current()
+            if (climate.canSetAc() && current.canSetAc()) {
+                selectSwitch("A/C", current?.compressorOn, HvacCommand::Compressor)
+            } else openOemPanel()
+        }.apply { context.getDrawable(R.drawable.ic_dock_snow)?.mutate()?.let { symbol(it, 46) } }
+        mainRow.cell(chipPower, 220)
+        mainRow.cell(chipAc, 220)
+        mainRow.cell(climateKey("−", 44) { adjustTemperature(-HvacCommand.STEP_C) }.apply {
+            contentDescription = "降低温度 0.5℃"
+            setTextColor(if (nightBand) 0xFF83C9FF.toInt() else cAccent2)
+        }, 100, 24)
+        tempValue = climateKey("", 56) { chooseTemperature() }
+        mainRow.cell(tempValue)
+        mainRow.cell(climateKey("+", 42) { adjustTemperature(HvacCommand.STEP_C) }.apply {
+            contentDescription = "升高温度 0.5℃"
+            setTextColor(if (nightBand) 0xFFFFB28B.toInt() else 0xFFB24A1D.toInt())
+        }, 100)
+
+        val fan = root.row(78, 20)
+        fanValue = panelText("风速", 21).apply { gravity = Gravity.CENTER }
+        fan.cell(fanValue, 92)
+        fan.cell(climateKey("−", 32) { changeFan(-1) }.apply { contentDescription = "降低风速" })
+        fanLevels.clear()
+        for (level in 0..HvacCommand.MAX_FAN) {
+            val key = climateKey("$level", 25) { setFanLevel(level) }.apply {
+                contentDescription = if (level == 0) "0 档，关闭空调" else "风速 $level 档"
+            }
+            fanLevels.add(key)
+            fan.cell(key, gap = 8)
+        }
+        fan.cell(climateKey("+", 32) { changeFan(1) }.apply { contentDescription = "提高风速" }, gap = 8)
+
+        val outlets = root.row(92, 14)
+        outlets.cell(panelText("风向", 21).apply { gravity = Gravity.CENTER }, 92)
+        chipDirections.clear()
+        for (direction in HvacCommand.directions) {
+            val key = climateKey(DIRECTIONS[direction - 1]) { setFanDirection(direction) }
+            key.symbol(climateSymbol(direction), 42)
+            chipDirections.add(key)
+            outlets.cell(key)
+        }
+
+        val extra = root.row(90, 20)
+        chipRecirc = climateKey("循环模式") { toggleRecirculation() }
+        chipAuto = climateKey("AUTO") {
+            val current = oem.current()
+            when {
+                !climate.hasAutoControl() || !current.hasAutoControl() -> openOemPanel()
+                current?.autoClimateOn == true || climate?.autoClimateOn == true ->
+                    feedback(context.getString(R.string.hvac_manual_auto_exit))
+                // 状态未知时也允许下发：原车只有“开启请求”，重复请求无害。
+                else -> sendHvac(HvacCommand.EnableAuto, "开启 AUTO")
+            }
+        }
+        chipFrontDefrost = climateKey("前除霜") { toggleFrontDefrost() }
+        chipRearDefrost = climateKey("后除霜") {
+            val current = oem.current()
+            if (climate.canSetRear() && current.canSetRear()) {
+                selectSwitch("后除霜", current?.rearDefrostOn, HvacCommand::RearDefrost)
+            } else openOemPanel()
+        }
+        extra.cell(chipRecirc); extra.cell(chipAuto); extra.cell(chipFrontDefrost); extra.cell(chipRearDefrost)
+
+        val footer = root.row(44, 16)
+        actionStatus = panelText("", 18, cDim).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        footer.cell(actionStatus)
+        footer.cell(panelText("0 档关闭空调", 17, cDim).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }, 160)
         return root
-    }
-
-    private fun bigStep(label: String, onClick: () -> Unit): View = TextView(context).apply {
-        text = label
-        textSize = sf(34f)
-        setTextColor(cText)
-        gravity = Gravity.CENTER
-        isFocusable = true
-        isClickable = true
-        background = GradientDrawable().apply {
-            cornerRadius = d(24).toFloat()
-            setColor(cChipBg)
-        }
-        setOnClickListener { onClick() }
-        layoutParams = LinearLayout.LayoutParams(d(96), d(96))
-    }
-
-    private fun stepButton(label: String, size: Int, onClick: () -> Unit): View = TextView(context).apply {
-        text = label
-        textSize = sf(26f)
-        setTextColor(cText)
-        gravity = Gravity.CENTER
-        isFocusable = true
-        isClickable = true
-        background = GradientDrawable().apply {
-            cornerRadius = d(18).toFloat()
-            setColor(cChipBg)
-        }
-        setOnClickListener { onClick() }
-        layoutParams = LinearLayout.LayoutParams(d(size), d(size))
-    }
-
-    private fun wideParams(first: Boolean = false) = LinearLayout.LayoutParams(0, d(72), 1f).apply {
-        if (!first) marginStart = d(10)
-    }
-
-    private fun wideChip(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
-        text = label
-        textSize = sf(18f)
-        setTextColor(cText)
-        gravity = Gravity.CENTER
-        isSingleLine = true
-        isFocusable = true
-        isClickable = true
-        background = GradientDrawable().apply {
-            cornerRadius = d(16).toFloat()
-            setColor(cChipBg)
-        }
-        setOnClickListener { onClick() }
-    }
-
-    private fun panelDividerLine(): View = View(context).apply {
-        setBackgroundColor(cHairline)
-        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, d(1)).apply { topMargin = d(14) }
     }
 
     private fun changeFan(delta: Int) {
-        if (moving) return
-        val current = if (fresh(optFanAt)) optFan ?: 0 else
-            numberOk(lastReadings, "hvac.fanSpeed")?.toInt() ?: 0
-        setFanLevel((current + delta).coerceIn(0, 9))
+        val level = oem.current()?.fanLevel
+        val target = hvacSteps.fanTarget(level, delta)
+        if (target != null) setFanLevel(target)
+        else feedback(if (level == null) "请直接选择风速档位" else "已到风速调节范围边界", panelWarning)
     }
 
     private fun setFanLevel(level: Int) {
-        if (moving) return
-        optFan = level
-        optFanAt = System.currentTimeMillis()
-        fanValue?.text = level.toString()
-        fanDots.forEachIndexed { index, dot ->
-            (dot.background as? GradientDrawable)?.setColor(
-                if (index < level) (cAccent and 0x00FFFFFF) or 0xCC000000.toInt() else cChipBg,
-            )
-        }
-        sendControl("hvac.fanSpeed.set", "{\"level\":$level}")
-    }
-
-    private fun toggleAuto() {
-        if (moving) return
-        sendControl("hvac.auto.enable", "{}")
-    }
-
-    private fun showPopup(content: View, anchor: View = expandButton) {
-        // A panel that declares its width is measured with it, so inner rows are never squeezed.
-        val declaredWidth = content.layoutParams?.width ?: 0
-        val widthSpec = if (declaredWidth > 0) {
-            MeasureSpec.makeMeasureSpec(declaredWidth, MeasureSpec.EXACTLY)
-        } else {
-            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-        }
-        content.measure(widthSpec, MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-        val popup = PopupWindow(content, content.measuredWidth, content.measuredHeight, true).apply {
-            setBackgroundDrawable(null)
-            isOutsideTouchable = true
-        }
-        panel = popup
-        anchor.post {
-            val location = IntArray(2)
-            anchor.getLocationInWindow(location)
-            val panelHeight = content.measuredHeight.coerceAtLeast(1)
-            val y = if (edge == StatusRailEdge.TOP) location[1] + anchor.height + d(12)
-            else (location[1] - panelHeight - d(12)).coerceAtLeast(d(12))
-            val x = (location[0] + anchor.width / 2 - content.measuredWidth / 2)
-                .coerceIn(d(12), (resources.displayMetrics.widthPixels - content.measuredWidth - d(12)).coerceAtLeast(d(12)))
-            runCatching { popup.showAtLocation(anchor, Gravity.NO_GRAVITY, x, y) }
-                .onFailure { popup.dismiss() }
-        }
+        if (HvacCommand.fanLevel(level) == null) return
+        hvacSteps.setFanTarget(level)
+        sendHvac(HvacCommand.Fan(level), if (level == 0) "0 档（关闭空调）" else "风速 $level 档")
     }
 
     private fun buildPanel(): View {
-        val comps = components
-        val showSeat = StatusRailSettings.showSeatSection(context) && "seat" in comps
-        val showDrive = "drive" in comps
-        val showScene = StatusRailSettings.showSceneSection(context) && "scene" in comps
-        val showTail = "tailgate" in comps
-        val showFog = "fog" in comps
-        // The panel mirrors the band selection: disabled modules disappear instead of leaving dead
-        // controls behind; a completely empty selection still shows the mode switches.
-        val none = !showSeat && !showDrive && !showScene && !showTail && !showFog
-        val showRight = showDrive || showScene || showTail || showFog || none
-
-        val root = LinearLayout(context).apply { orientation = VERTICAL }
-        val body = LinearLayout(context).apply {
-            orientation = if (horizontal) HORIZONTAL else VERTICAL
-            setPadding(d(28), d(24), d(28), d(18))
+        val root = panelColumn()
+        val header = root.row(56)
+        driveSummary = panelText("车辆状态", 25).apply { typeface = Typeface.DEFAULT_BOLD }
+        header.cell(driveSummary)
+        header.cell(panelKey("‹  空调") { switchPanel(false) }, 138)
+        header.cell(panelKey("×", 32) { panel?.dismiss() }.apply { contentDescription = "关闭面板" }, 62)
+        val scenes = StatusRailSettings.showSceneSection(context)
+        val body = root.row(460, 18)
+        vehicleSummary = VehicleOverviewView(context, cText, cDim, panelAccent, panelWarning, cChipBg)
+        body.cell(vehicleSummary, 480)
+        val actions = LinearLayout(context).apply { orientation = VERTICAL }
+        body.cell(actions, gap = 28)
+        if (!layersRequested && !worker.isShutdown) {
+            layersRequested = true
+            val app = context.applicationContext
+            worker.execute {
+                val car = F510CarLayers.load(app)
+                main.post {
+                    carLayers = car
+                    if (running && vehiclePage) vehicleSummary?.update(vehicle, car)
+                }
+            }
         }
-        if (showSeat) {
-            body.addView(seatColumn(), LinearLayout.LayoutParams(d(420), WRAP_CONTENT))
+        presetChips.clear()
+        if (scenes) {
+            actions.row(28, 4).cell(panelText("原车空调预设", 18, cDim))
+            val presets = actions.row(68, 8)
+            for (mode in listOf(CabinPreset.COOL, CabinPreset.WARM, CabinPreset.OFF)) {
+                val chip = panelKey(mode.label) { confirmCabin(CabinCommand.Preset(mode), mode.label) }
+                presetChips[mode] = chip
+                presets.cell(chip)
+            }
         }
-        if (showSeat && showRight) {
-            body.addView(panelDivider())
+        actions.row(28, if (scenes) 20 else 4).cell(panelText("照明与提示", 18, cDim))
+        settingChips.clear()
+        for (pair in CabinSetting.entries.chunked(2)) {
+            val line = actions.row(if (scenes) 74 else 94, 10)
+            for (key in pair) {
+                val chip = panelKey(key.label, 20) { selectSetting(key) }
+                settingChips[key] = chip
+                line.cell(chip)
+            }
         }
-        body.addView(
-            modeColumn(
-                showDrive = showDrive || none,
-                showScene = showScene || none,
-                showTail = showTail || none,
-                showFog = showFog || none,
-            ),
-            LinearLayout.LayoutParams(d(460), WRAP_CONTENT),
-        )
-        root.addView(body, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        root.addView(View(context).apply { background = edgeGlow() },
-            LinearLayout.LayoutParams(MATCH_PARENT, d(3)).apply {
-                marginStart = d(34); marginEnd = d(34); topMargin = d(12); bottomMargin = d(12)
-            })
+        actions.row(28, 18).cell(panelText("原车入口", 18, cDim))
+        val buttons = actions.row(if (scenes) 68 else 86, 8)
+        parkedKeys.clear()
+        buttons.cell(panelKey("原车空调  ›") { openOemPanel() })
+        buttons.cell(panelKey("车辆设置  ›") {
+            if (!running || !vehiclePage || panel?.isShowing != true) return@panelKey
+            if (InterfaceProbe.openVehicleSettings(context)) panel?.dismiss()
+            else actionStatus?.text = "原车设置不可用，请从车机桌面打开"
+        })
+        actionStatus = panelText("", 18, cDim)
+        root.row(40, 12).cell(actionStatus)
         return root
     }
 
-    private fun panelDivider(): View {
-        val v = View(context).apply { setBackgroundColor(cHairline) }
-        v.layoutParams = if (horizontal) {
-            LinearLayout.LayoutParams(d(1), d(150)).apply { marginStart = d(20); marginEnd = d(20) }
-        } else {
-            LinearLayout.LayoutParams(MATCH_PARENT, d(1)).apply { topMargin = d(12); bottomMargin = d(12) }
+    private fun showParkingState(parked: Boolean) {
+        for (key in parkedKeys) {
+            key.isEnabled = parked
+            key.alpha = if (parked) 1f else 0.52f
         }
-        return v
     }
 
-    private fun panelLabel(text: String) = TextView(context).apply {
-        this.text = text
-        textSize = sf(18f)
-        setTextColor(cDim)
-        includeFontPadding = false
+    private fun renderVehiclePanel() {
+        val current = cabin?.cabin()
+        val ready = oem.canAdjust()
+        val parked = (oem as? com.hpplay.cluster.SgmwClimateReader)?.parkedNow() == true
+        showParkingState(ready)
+        driveSummary?.text = if (ready) "车控 · 可调节" else "车控 · 等待实时车况"
+        driveSummary?.setTextColor(if (ready) cText else panelWarning)
+        vehicleSummary?.update(vehicle, carLayers)
+        for ((mode, chip) in presetChips) {
+            val active = mode == current?.preset && mode != CabinPreset.OFF
+            chip.isSelected = active
+            chip.isEnabled = ready && mode.allowedFrom(current?.preset)
+            chip.alpha = if (ready && (active || chip.isEnabled)) 1f else 0.5f
+        }
+        for ((key, chip) in settingChips) {
+            val reading = current?.settings?.get(key)
+            val value = reading?.let { key.options.getOrNull(it.code - 1) }
+            chip.text = "${key.label} · ${value ?: "暂无回读"}"
+            chip.isEnabled = parked && reading?.writable == true
+            chip.alpha = if (chip.isEnabled) 1f else 0.6f
+        }
+        if (actionStatus?.text.isNullOrEmpty()) {
+            actionStatus?.text = "空调预设可随时调节；照明与提示需驻车。寻车、锁车仅设置提示方式。"
+        }
     }
 
-    private fun seatColumn(): View {
-        val col = LinearLayout(context).apply { orientation = VERTICAL }
-        col.addView(panelLabel("座椅加热 / 通风"))
-        val grid = LinearLayout(context).apply { orientation = VERTICAL }
-        val seats = listOf("driver" to "主驾", "passenger" to "副驾", "rearLeft" to "左后", "rearRight" to "右后")
-        seats.chunked(2).forEach { pair ->
-            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            pair.forEach { (key, label) ->
-                val text = TextView(context).apply {
-                    text = "$label · --"
-                    textSize = sf(17f)
-                    setTextColor(cDim)
-                    gravity = Gravity.CENTER
-                    includeFontPadding = false
-                    background = GradientDrawable().apply {
-                        cornerRadius = d(15).toFloat()
-                        setColor(cChipBg)
+    private fun selectSetting(key: CabinSetting) {
+        val current = cabin?.cabin()?.settings?.get(key) ?: return
+        if ((oem as? com.hpplay.cluster.SgmwClimateReader)?.parkedNow() != true || !current.writable) return
+        val owner = actionStatus
+        AlertDialog.Builder(context).setTitle(key.label).setItems(key.options.toTypedArray()) { _, index ->
+            if (owner !== actionStatus || !vehiclePage || index + 1 == current.code) return@setItems
+            confirmCabin(CabinCommand.Setting(key, index + 1), "${key.label} · ${key.options[index]}")
+        }.show()
+    }
+
+    private fun confirmCabin(command: CabinCommand, label: String) {
+        val service = cabin ?: return
+        val before = service.cabin() ?: return
+        val owner = panel ?: return
+        val status = actionStatus ?: return
+        fun allowed() = if (command is CabinCommand.Setting) {
+            (oem as? com.hpplay.cluster.SgmwClimateReader)?.parkedNow() == true
+        } else oem.canAdjust()
+        if (!running || !vehiclePage || !allowed() || !before.allows(command)) return
+        val detail = when (command) {
+            is CabinCommand.Preset -> if (command.target == CabinPreset.OFF) "将关闭当前空调预设。" else "由原车调整温度、风向和风量，风量可能升至最高档。"
+            is CabinCommand.Setting -> "只修改原车偏好，以车辆回读为准。"
+        }
+        AlertDialog.Builder(context).setTitle(label).setMessage(detail).setNegativeButton("取消", null)
+            .setPositiveButton("确认") { _, _ ->
+                if (!running || !vehiclePage || owner !== panel || !owner.isShowing || status !== actionStatus) return@setPositiveButton
+                if (!allowed() || service.cabin() != before) {
+                    status.text = "车况已变化，请重新选择"
+                    return@setPositiveButton
+                }
+                val request = ++hvacRequest
+                status.text = "$label · 请求中"
+                service.sendCabin(command) { sent ->
+                    main.post {
+                        if (!running || status !== actionStatus || request != hvacRequest) return@post
+                        status.text = if (sent) "$label · 已发给原车，以回读为准" else "$label · 未确认，请查看原车设置"
+                        status.setTextColor(if (sent) cAccent else RED)
                     }
-                    isClickable = true
-                    setOnClickListener { cycleSeatHeat(key) }
-                    setOnLongClickListener { cycleSeatVent(key); true }
                 }
-                seatCards[key] = text
-                row.addView(text, LinearLayout.LayoutParams(d(190), d(64)).apply { marginEnd = d(9); bottomMargin = d(9) })
-            }
-            grid.addView(row)
-        }
-        col.addView(grid, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(10) })
-        return col
-    }
-
-    private fun modeColumn(showDrive: Boolean, showScene: Boolean, showTail: Boolean, showFog: Boolean): View {
-        val col = LinearLayout(context).apply { orientation = VERTICAL }
-        if (showDrive) {
-            col.addView(panelLabel("驾驶模式"))
-            val driveRow = LinearLayout(context).apply { orientation = HORIZONTAL }
-            listOf("standard" to "标准", "economy" to "经济", "sport" to "运动", "economyPlus" to "经济+")
-                .forEach { (code, label) ->
-                    val button = segButton(label) { sendControl("drive.mode.set", "{\"mode\":\"$code\"}") }
-                    driveButtons[code] = button
-                    driveRow.addView(button, LinearLayout.LayoutParams(0, d(52), 1f).apply { marginEnd = d(8) })
-                }
-            col.addView(driveRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(12) })
-        }
-
-        if (showScene) {
-            col.addView(panelLabel("场景模式"), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(16) })
-            val sceneRow = LinearLayout(context).apply { orientation = HORIZONTAL }
-            listOf("rest" to "休息", "camp" to "露营", "off" to "关闭").forEach { (code, label) ->
-                val button = segButton(label) { sendControl("scene.mode.set", "{\"mode\":\"$code\"}") }
-                sceneButtons[code] = button
-                sceneRow.addView(button, LinearLayout.LayoutParams(0, d(52), 1f).apply { marginEnd = d(8) })
-            }
-            col.addView(sceneRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = d(12) })
-        }
-
-        if (showTail || showFog) {
-            val actions = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            if (showTail) actions.addView(panelChip("尾门 · 开") { confirmTailgate() })
-            if (showFog) {
-                actions.addView(panelChip("雾灯") { toggleFog() },
-                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = if (showTail) d(8) else 0 })
-            }
-            col.addView(actions, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = d(14) })
-        }
-        return col
-    }
-
-    private fun panelChip(text: String, onClick: () -> Unit): TextView = TextView(context).apply {
-        this.text = text
-        textSize = sf(16f)
-        setTextColor(cText)
-        gravity = Gravity.CENTER
-        isSingleLine = true
-        maxLines = 1
-        setPadding(d(16), d(10), d(16), d(10))
-        background = GradientDrawable().apply {
-            cornerRadius = d(13).toFloat()
-            setColor(cChipBg)
-        }
-        isClickable = true
-        setOnClickListener { onClick() }
-    }
-
-    private fun segButton(label: String, onClick: () -> Unit): TextView = TextView(context).apply {
-        text = label
-        textSize = sf(14f)
-        isSingleLine = true
-        ellipsize = TextUtils.TruncateAt.END
-        setTextColor(cDim)
-        gravity = Gravity.CENTER
-        background = GradientDrawable().apply {
-            cornerRadius = d(13).toFloat()
-            setColor(cChipBg)
-        }
-        isClickable = true
-        setOnClickListener { onClick() }
+            }.show()
     }
 
     // ------------------------------------------------------------------ data
@@ -1092,91 +1015,72 @@ class StatusRailView(
     fun start() {
         if (running) return
         running = true
-        if (cachedReadings.isNotEmpty()) {
-            runCatching { applyReadings(cachedReadings, cachedSentry) }
-        }
+        if (climateService == null) oem.start()
+        generation++
         main.post(poll)
     }
 
     fun stop() {
         running = false
+        if (climateService == null) oem.stop()
+        climate = null
+        vehicle = ClusterTelemetrySnapshot()
+        generation++
         main.removeCallbacks(poll)
+        val popup = panel
+        clearPanel()
+        popup?.dismiss()
+    }
+
+    internal fun dispose() {
+        stop()
+        if (climateService == null) oem.close()
+        worker.shutdown()
+    }
+
+    override fun onDetachedFromWindow() {
+        if (climateService == null) stop()
+        super.onDetachedFromWindow()
     }
 
     private fun refresh() {
-        if (refreshing || !running) return
+        if (!running) return
+        climate = oem.current()
+        if (vehiclePage) renderVehiclePanel() else renderClimatePanel()
+        if (refreshing || (edge == StatusRailEdge.OFF && !vehiclePage)) return
         refreshing = true
-        val appContext = context.applicationContext
+        val owner = generation
+        val app = context.applicationContext
+        val readSentry = edge != StatusRailEdge.OFF && "sentry" in components
         worker.execute {
-            val readings = runCatching { LingFansClient.read(appContext, KEYS) }.getOrDefault(emptyMap())
-            val sentry = runCatching { SentryState.readRecording(appContext) }.getOrNull()
+            val snapshot = runCatching {
+                val raw = hub.read()
+                (oem as? com.hpplay.cluster.SgmwClimateReader)?.correctDoorPositions(raw) ?: raw
+            }.getOrElse { ClusterTelemetrySnapshot() }
             main.post {
                 refreshing = false
-                applyReadings(readings, sentry)
+                if (running && generation == owner) applyReadings(snapshot)
+            }
+            if (readSentry) {
+                val recording = runCatching { SentryState.readRecording(app) }.getOrNull()
+                main.post { if (running && generation == owner) renderSentry(recording) }
             }
         }
     }
 
-    private var lastReadings: Map<String, LingFansReading> = emptyMap()
-
-    /** Tap feedback that survives until the desktop reports back (SENT is not "executed"). */
-    private val optimistic = HashMap<String, Pair<Boolean, Long>>()
-
-    private fun optimisticOn(id: String, reported: Boolean): Boolean {
-        val entry = optimistic[id] ?: return reported
-        if (System.currentTimeMillis() - entry.second > 6000L) {
-            optimistic.remove(id)
-            return reported
-        }
-        return entry.first
-    }
-
-    /** 第一轮真实数据到达时回调一次（宿主用它决定何时显示状态条）。 */
     var onDataReady: (() -> Unit)? = null
-
-    @Volatile
     private var dataReadyFired = false
 
-    private fun applyReadings(readings: Map<String, LingFansReading>, sentryRecording: Boolean?) {
-        lastReadings = readings
-        if (readings.isNotEmpty() && !dataReadyFired) {
+    private fun applyReadings(readings: ClusterTelemetrySnapshot) {
+        vehicle = readings
+        if (!dataReadyFired && (readings.hasDisplayFields || climate != null || ClusterMediaFeed.current?.hasTrack == true)) {
             dataReadyFired = true
             onDataReady?.invoke()
         }
-        if (readings.isNotEmpty()) {
-            cachedReadings = readings
-            cachedSentry = sentryRecording
-        }
-        val speed = number(readings, "vehicle.speed")
-        moving = speed != null && speed > 0
-        val mute = if (moving) 0.4f else 1f
-        controls.values.forEach {
-            it.alpha = mute
-            it.isEnabled = !moving
-        }
-
-        if (style == BandStyle.AUTO) {
-            val reported = readings["display.nightMode"]
-            if (reported?.status == "ok") {
-                val night = if (forcedNight != null) forcedNight else
-                    (reported.value == true || reported.value?.toString() == "true")
-                if (night != nightNow) {
-                    nightNow = night
-                    resolvePalette()
-                }
-            }
-        }
         chips["soc"]?.let { chip ->
-            val soc = number(readings, "battery.soc")
-            // Charging means exactly one thing on this car: parked in P with negative pack power.
-            // SOC creep while driving is normal consumption drift, not charging.
-            val power = numberOk(readings, "battery.power")
-            val gearNow = string(readings, "vehicle.gearName")
-                ?: (if (bool(readings, "vehicle.parking") == true) "P"
-                else gearFromRaw(numberOk(readings, "vehicle.gear")))
-            val parked = bool(readings, "vehicle.parking") == true || gearNow == "P"
-            val charging = parked && power != null && power < 0.0
-            chip.text.text = if (soc == null) "--" else "${format(soc, 0)}%"
+            val soc = readings.socPercent
+            val charging = readings.charging == true
+            chip.text.text = if (soc == null) "--" else "$soc%"
             chip.label?.text = if (charging) "充电中" else "电量"
             val color = when {
                 charging -> AMBER
@@ -1189,10 +1093,8 @@ class StatusRailView(
             chip.icon?.setColorFilter(color)
         }
         chips["range"]?.let { chip ->
-            // `vehicle.remainingRange` is a raw vendor value: a 0 next to a healthy SOC is "unknown",
-            // not an empty battery.
-            val range = number(readings, "vehicle.remainingRange")?.takeIf { it > 0.0 }
-            chip.text.text = if (range == null) "--" else "${format(range, 0)} km"
+            val range = readings.combinedRangeKm
+            chip.text.text = if (range == null) "--" else "$range km"
             val color = when {
                 range == null -> cText
                 range < 30 -> RED
@@ -1203,54 +1105,31 @@ class StatusRailView(
             chip.icon?.setColorFilter(color)
         }
         chips["gear"]?.let { chip ->
-            val parking = bool(readings, "vehicle.parking")
-            val gear = string(readings, "vehicle.gearName")
-                ?: if (parking == true) "P" else gearFromRaw(number(readings, "vehicle.gear"))
-            // Without a gear there is no badge worth showing: a bare `--` reads better than `[--] --`.
+            val gear = readings.gear
             chip.badge?.visibility = if (gear == null) View.GONE else View.VISIBLE
-            chip.badge?.text = gear ?: ""
-            chip.text.text = when {
-                parking == true -> "驻车"
-                gear != null -> gear
-                else -> "--"
-            }
+            chip.badge?.text = gear.orEmpty()
+            chip.text.text = if (gear == "P" && readings.speedKmh == 0) "驻车" else gear ?: "--"
         }
         chips["speed"]?.let { chip ->
-            // Raw vehicle speed can arrive as a vendor counter; only a plausible road speed is shown,
-            // otherwise fall back to the GPS speed from the same provider.
-            // Parked cars report GPS drift; a P-gear reading wins over a noisy GPS speed.
-            val parking = bool(readings, "vehicle.parking")
-            val speed = if (parking == true) {
-                0.0
-            } else {
-                saneSpeed(number(readings, "vehicle.speed"))
-                    ?: saneSpeed(number(readings, "location.speed"))
-            }
-            chip.text.text = if (speed == null) "--" else "${format(speed, 0)} km/h"
+            chip.text.text = readings.speedKmh?.let { "$it km/h" } ?: "--"
             chip.icon?.setColorFilter(cText)
         }
+        val hvac = oem.current()
+        climate = hvac
+        val power = hvac?.hvacOn
+        val on = power == true
+        val temp = hvac?.targetTemperatureC
+        val level = hvac?.fanLevel
         acLabel?.let { label ->
-            val power = bool(readings, "hvac.power")
-            val acRaw = bool(readings, "hvac.ac")
-            val ac = if (fresh(optAcAt)) optAc else acRaw
-            val temp = if (fresh(optTempAt)) optTemp else number(readings, "hvac.temperature")
-            val fan = if (fresh(optFanAt)) optFan?.toDouble() else number(readings, "hvac.fanSpeed")
-            val on = ac == true || power == true
             label.text = when {
-                !horizontal -> when {
-                    temp != null -> "${format(temp, 1)}℃"
-                    on -> "开"
-                    power == false || acRaw == false -> "关"
-                    else -> "--"
-                }
-                on -> buildString {
-                    append("空调 ")
-                    append(if (ac == true) "制冷" else "制热")
+                power == false -> if (horizontal) "空调 关" else "关"
+                !horizontal -> temp?.let { "${format(it, 1)}℃" } ?: if (on) "开" else "--"
+                else -> buildString {
+                    append(if (on) "空调 开" else "空调 --")
+                    if (hvac?.compressorOn == true) append(" · A/C")
                     temp?.let { append(" ${format(it, 1)}℃") }
-                    fan?.let { append(" · ${format(it, 0)}档") }
+                    level?.let { append(" · ${it}档") }
                 }
-                power == false || acRaw == false -> "空调 关"
-                else -> "空调 --"
             }
             label.setTextColor(if (on) cOnIcon else cText)
             val container = label.parent as? View
@@ -1260,17 +1139,11 @@ class StatusRailView(
             }
         }
         chips["climate"]?.let { chip ->
-            val power = bool(readings, "hvac.power")
-            val acRaw = bool(readings, "hvac.ac")
-            val ac = if (fresh(optAcAt)) optAc else acRaw
-            val temp = if (fresh(optTempAt)) optTemp else number(readings, "hvac.temperature")
-            val fan = if (fresh(optFanAt)) optFan?.toDouble() else number(readings, "hvac.fanSpeed")
-            val on = power == true || ac == true
             chip.text.text = when {
-                temp != null && fan != null -> "${format(temp, 1)}℃ · ${format(fan, 0)}档"
+                power == false -> "空调 · 关"
+                temp != null && level != null -> "${format(temp, 1)}℃ · ${level}档"
                 temp != null -> "${format(temp, 1)}℃"
                 on -> "空调 · 开"
-                power == false || ac == false -> "空调 · 关"
                 else -> "--"
             }
             val color = if (on) cAccent else cText
@@ -1278,413 +1151,234 @@ class StatusRailView(
             chip.icon?.setColorFilter(color)
         }
         chips["doors"]?.let { chip ->
-            val summary = string(readings, "body.doorSummary")
-            val open = bool(readings, "body.doorsOpen")
-            val doors = openDoors(readings)
-            val warn = open == true || doors.isNotEmpty()
-            // Name the open doors instead of a generic warning: the desktop's summary already does
-            // it, and when it is missing we rebuild the list from the per-door flags.
-            chip.text.text = when {
-                doors.isNotEmpty() -> "开：${doors.joinToString("/")}"
-                summary != null -> summary
-                warn -> "车门未关"
-                open == false -> "车门已关闭"
-                else -> "--"
-            }
+            val warn = readings.doorsOpen == true || readings.openDoors.isNotEmpty()
+            chip.text.text = VehicleRailText.doors(readings)
             chip.text.setTextColor(if (warn) AMBER else cText)
             chip.icon?.setColorFilter(if (warn) AMBER else cText)
         }
-        chips["sentry"]?.let { chip ->
-            chip.text.text = when (sentryRecording) {
-                true -> if (slim) "REC" else "录制中"
-                false -> "待机"
-                null -> "--"
-            }
-            val color = if (sentryRecording == true) cAccent else cDim
-            chip.text.setTextColor(color)
-            chip.icon?.setColorFilter(color)
+        chips["power"]?.text?.text = readings.powerKw?.let { "${format(it.toDouble(), 1)} kW" } ?: "--"
+        chips["charging"]?.text?.text = VehicleRailText.charge(readings)
+        chips["trip"]?.text?.text = readings.tripKm?.let { "${format(it, 1)} km" } ?: "--"
+        chips["media"]?.text?.text = ClusterMediaFeed.current?.title ?: "--"
+        driveLabel?.text = "驾驶 ${VehicleRailText.drive(readings)}"
+        sceneLabel?.text = when (val scene = cabin?.cabin()?.preset) {
+            null -> "预设 --"
+            CabinPreset.OFF -> "预设 关"
+            else -> scene.label
         }
-        chips["power"]?.let { chip ->
-            val power = number(readings, "battery.power")
-            chip.text.text = when {
-                power == null -> "--"
-                power < 0 -> "${format(-power, 1)}kW 回收"
-                else -> "${format(power, 1)} kW"
-            }
-        }
-        chips["temp"]?.let { chip ->
-            val temp = number(readings, "system.temperatureCelsius")
-            chip.text.text = if (temp == null) "--" else "${format(temp, 0)}℃"
-        }
-        chips["trip"]?.let { chip ->
-            // Today's distance is what a driver expects from a "trip" chip; fall back to this trip.
-            val today = number(readings, "daily.distance")
-            val session = number(readings, "trip.distance")
-            val km = today ?: session
-            chip.text.text = if (km == null) "--" else "${format(km, 1)} km"
-        }
-        chips["location"]?.let { chip ->
-            // GPS accuracy only: the speed chip already covers speed, duplicating it reads as a bug.
-            val accuracy = number(readings, "location.accuracy")
-            chip.text.text = if (accuracy == null) "--" else "±${format(accuracy, 0)}m"
-        }
-        chips["media"]?.let { chip ->
-            chip.text.text = string(readings, "media.title") ?: "--"
-        }
-
-        // panel state
-        val reportedTemp = number(readings, "hvac.temperature")
-        if (fresh(optTempAt)) {
-            currentTemp = optTemp
-        } else {
-            currentTemp = reportedTemp
-        }
-        currentTemp?.let { tempValue?.text = format(it, 1) }
-        val reportedFan = number(readings, "hvac.fanSpeed")
-        val fanNumber = (if (fresh(optFanAt)) optFan?.toDouble() else reportedFan)
-        fanValue?.text = fanNumber?.let { format(it, 0) } ?: "--"
-        val fan = fanNumber?.toInt() ?: 0
-        fanDots.forEachIndexed { index, dot ->
-            (dot.background as? GradientDrawable)?.setColor(if (index < fan) cAccent else cHairline)
-        }
-        val autoOn = bool(readings, "hvac.auto") == true
-        val recircReported = number(readings, "hvac.recirculation")?.let { it == 1.0 }
-        val recircInner = if (fresh(optRecircAt)) optRecirc else recircReported
-        val acOnChip = if (fresh(optAcAt)) optAc == true else bool(readings, "hvac.ac") == true
-        val powerOn = bool(readings, "hvac.power") == true || acOnChip
-        listOf(
-            chipAuto to autoOn,
-            chipRecirc to (recircInner == true),
-            chipAc to acOnChip,
-            chipPower to powerOn,
-        ).forEach { (chip, on) ->
-            chip?.let { paintToggleChip(it, on) }
-        }
-        val frontOn = if (fresh(optFrontDefrostAt)) optFrontDefrost == true
-            else bool(readings, "hvac.frontDefrost") == true
-        val rearOn = if (fresh(optRearDefrostAt)) optRearDefrost == true
-            else bool(readings, "hvac.rearDefrost") == true
-        chipFrontDefrost?.let { paintToggleChip(it, frontOn) }
-        chipRearDefrost?.let { paintToggleChip(it, rearOn) }
-        val direction = if (fresh(optDirectionAt)) optDirection
-            else numberOk(readings, "hvac.fanDirection")?.toInt()
-        chipDirections.forEachIndexed { index, chip -> paintToggleChip(chip, direction == index + 1) }
-        chipRecirc?.text = when (recircInner) {
-            true -> "内循环"
-            false -> "外循环"
-            null -> "循环 --"
-        }
-        val reportedDrive = string(readings, "drive.modeCode")
-        val driveCode = if (fresh(optDriveAt)) optDriveCode ?: reportedDrive else reportedDrive
-        val driveName = string(readings, "drive.modeName")
-            ?: DRIVE_MODES.firstOrNull { it.first == driveCode }?.second
-        driveLabel?.text = if (driveName != null) "驾驶 $driveName" else "驾驶 --"
-        driveLabel?.setTextColor(if (driveName != null) cOnIcon else cText)
-        (driveLabel?.parent as? View)?.background = controlBackground(driveName != null)
-        val reportedScene = string(readings, "scene.modeCode")
-        val sceneCode = if (fresh(optSceneAt)) optSceneCode ?: reportedScene else reportedScene
-        val sceneName = string(readings, "scene.stateName")
-            ?: SCENE_MODES.firstOrNull { it.first == sceneCode }?.second
-        sceneLabel?.text = if (sceneName != null) "场景 $sceneName" else "场景 --"
-        val sceneActive = sceneName != null && sceneCode != "off"
-        sceneLabel?.setTextColor(if (sceneActive) cOnIcon else cText)
-        (sceneLabel?.parent as? View)?.background = controlBackground(sceneActive)
-        driveButtons.forEach { (code, button) ->
-            paintToggleChip(button, code == driveCode)
-        }
-        sceneButtons.forEach { (code, button) ->
-            paintToggleChip(button, code == sceneCode && sceneCode != "off")
-        }
-        seatCards.forEach { (seat, card) ->
-            val level = number(readings, "seat.$seat.heat")?.toInt() ?: 0
-            val label = when (seat) {
-                "driver" -> "主驾"
-                "passenger" -> "副驾"
-                "rearLeft" -> "左后"
-                else -> "右后"
-            }
-            val on = level > 0
-            card.text = "$label · ${if (on) "加热 $level 档" else "关"}"
-            card.setTextColor(if (on) cOnIcon else cDim)
-            (card.background as? GradientDrawable)?.apply {
-                if (on) {
-                    orientation = GradientDrawable.Orientation.TOP_BOTTOM
-                    setColors(intArrayOf(cAccent, shade(cAccent, 0.72f)))
-                    setStroke(0, 0)
-                } else {
-                    setColor(cChipBg)
-                    setStroke(d(1), cLine)
-                }
-            }
-        }
-        val fog = optimisticOn("fog", number(readings, "light.fog") == 2.0)
-        controls["fog"]?.let { view ->
-            val on = fog
+        if (vehiclePage) renderVehiclePanel() else renderClimatePanel()
+        controls["fog"]?.let(::refreshControlTint)
+        controls["tailgate"]?.let(::refreshControlTint)
+        controls["ac"]?.let { view ->
             view.background = controlBackground(on)
             (view as? FrameLayout)?.getChildAt(0)?.let { (it as? ImageView)?.setColorFilter(if (on) cOnIcon else cText) }
         }
-        val acOn = optimisticOn("ac", bool(readings, "hvac.power") == true || bool(readings, "hvac.ac") == true)
-        controls["ac"]?.let { view ->
-            view.background = controlBackground(acOn)
-            (view as? FrameLayout)?.getChildAt(0)?.let { (it as? ImageView)?.setColorFilter(if (acOn) cOnIcon else cText) }
+    }
+
+    private fun ClusterClimate?.canSetAc() = this?.compressorWritable == true && compressorOn != null
+    // 本车写过一次属性后读不回状态：仍允许操作，后除霜由选择器显式选开/关，AUTO 只有开启请求。
+    private fun ClusterClimate?.canSetRear() = this?.rearDefrostWritable == true
+    private fun ClusterClimate?.hasAutoControl() = this?.autoEnableSupported == true && autoClimateOn != true
+
+    private fun TextView.readout(title: String, detail: String) {
+        val label = "$title\n$detail"
+        if (TextUtils.equals(text, label)) return
+        maxLines = 2
+        setLineSpacing(p(3).toFloat(), 1f)
+        text = android.text.SpannableString(label).apply {
+            setSpan(android.text.style.AbsoluteSizeSpan(p(17)), title.length + 1, length,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
+    }
+
+    private fun renderClimatePanel() {
+        if (panelBody == null || vehiclePage) return
+        val state = climate
+        val ready = oem.supported && oem.canAdjust()
+        if (!ready) {
+            closeChoices()
+            hvacSteps.reset()
+        }
+        showParkingState(ready)
+        climateTitle?.text = when {
+            !oem.supported -> "当前版本不支持直连，请使用原车空调"
+            !ready && state == null -> "暂无回读 · 等待实时车况"
+            !ready -> "等待实时车况，暂不可调"
+            else -> "可调节"
+        }
+        climateTitle?.setTextColor(if (ready) panelAccent else panelWarning)
+        if (android.os.SystemClock.elapsedRealtime() >= feedbackUntil) {
+            actionStatus?.text = "显示原车回读  ·  -- 表示暂无回读"
+            actionStatus?.setTextColor(cDim)
+        }
+
+        // Only reported values drive the large numbers and selected states, never HvacSteps.
+        val temp = state?.targetTemperatureC?.let { format(it, 1) } ?: "--"
+        tempValue?.readout("$temp ℃", "目标温度 · 点按选择")
+        val level = state?.fanLevel
+        fanValue?.readout("风速", level?.let { "$it 档" } ?: if (state?.fanAuto == true) "AUTO" else "--")
+        fanLevels.forEachIndexed { index, key -> key.isSelected = level == index }
+        chipDirections.forEachIndexed { index, key -> key.isSelected = state?.fanDirection == index + 1 }
+
+        fun toggle(key: TextView?, title: String, value: Boolean?, direct: Boolean = true) {
+            val actual = when (value) { true -> "开"; false -> "关"; null -> "--" }
+            val detail = when {
+                !direct -> "$actual · 原车 ›"
+                key === chipAuto && value == true -> "开 · 手动退出"
+                else -> actual
+            }
+            key?.readout(title, detail)
+            key?.isSelected = value == true
+        }
+        toggle(chipPower, "空调电源", state?.hvacOn)
+        toggle(chipAc, "A/C", state?.compressorOn, state.canSetAc())
+        toggle(chipAuto, "AUTO", state?.autoClimateOn, state.hasAutoControl())
+        toggle(chipRearDefrost, "后除霜", state?.rearDefrostOn, state.canSetRear())
+        toggle(chipFrontDefrost, "前除霜", state?.frontDefrostOn)
+        chipRecirc?.readout("循环模式", when (state?.recirculationOn) {
+            true -> "内循环"; false -> "外循环"; null -> "--"
+        })
+        chipRecirc?.isSelected = state?.recirculationOn == true
     }
 
     // ------------------------------------------------------------------ actions
 
-    private fun toggleAc() {
-        if (moving) return
-        val on = (if (fresh(optAcAt)) optAc == true else bool(lastReadings, "hvac.ac") == true) ||
-            bool(lastReadings, "hvac.power") == true
-        val next = !on
-        optAc = next
-        optAcAt = System.currentTimeMillis()
-        optimistic["ac"] = next to System.currentTimeMillis()
-        controls["ac"]?.let { view ->
-            view.background = controlBackground(next)
-            (view as? FrameLayout)?.getChildAt(0)?.let { (it as? ImageView)?.setColorFilter(if (next) cOnIcon else cText) }
-        }
-        sendControl("hvac.power.set", "{\"on\":$next}")
+    private fun feedback(message: String, color: Int = cText) {
+        feedbackUntil = android.os.SystemClock.elapsedRealtime() + 4_000L
+        actionStatus?.text = message
+        actionStatus?.setTextColor(color)
     }
 
-    private fun toggleFog() {
-        if (moving) return
-        val on = number(lastReadings, "light.fog") == 2.0
-        val next = !on
-        optimistic["fog"] = next to System.currentTimeMillis()
-        controls["fog"]?.let { view ->
-            view.background = controlBackground(next)
-            (view as? FrameLayout)?.getChildAt(0)?.let { (it as? ImageView)?.setColorFilter(if (next) cOnIcon else cText) }
-        }
-        sendControl("light.fog.set", "{\"on\":$next}")
+    private fun climateReady(): Boolean {
+        if (!running || vehiclePage || panel?.isShowing != true) return false
+        if (oem.supported && oem.canAdjust()) return true
+        climate = oem.current()
+        renderClimatePanel()
+        feedback("未操作 · 等待实时车况", panelWarning)
+        return false
     }
 
-    /** The A/C chip writes `hvac.ac.set`; the separate power chip writes `hvac.power.set`. */
-    private fun toggleDefrost(front: Boolean) {
-        if (moving) return
-        val on = if (front) (bool(lastReadings, "hvac.frontDefrost") == true) else
-            (bool(lastReadings, "hvac.rearDefrost") == true)
-        val next = !on
-        if (front) {
-            optFrontDefrost = next; optFrontDefrostAt = System.currentTimeMillis()
-        } else {
-            optRearDefrost = next; optRearDefrostAt = System.currentTimeMillis()
+    private fun openOemPanel() {
+        if (!running || panel?.isShowing != true) return
+        when {
+            !oem.supported -> feedback("当前版本不支持直连", panelWarning)
+            oem.openPanel(context) -> panel?.dismiss()
+            else -> feedback("无法打开原车空调，请从车机桌面打开", panelWarning)
         }
-        (if (front) chipFrontDefrost else chipRearDefrost)?.let { paintToggleChip(it, next) }
-        val key = if (front) "hvac.frontDefrost" else "hvac.rearDefrost"
-        sendControl("$key.set", "{\"on\":$next}")
     }
+
+    private fun toggleAc() = selectSwitch("空调电源", oem.current()?.hvacOn, HvacCommand::Power)
+
+    /** 没有可靠回读时让用户明确选择目标，不能把未知状态当成关闭。 */
+    private fun selectSwitch(title: String, value: Boolean?, command: (Boolean) -> HvacCommand) {
+        fun applyTarget(on: Boolean) = sendHvac(command(on), "$title · ${if (on) "开启" else "关闭"}")
+        if (value != null) applyTarget(!value)
+        else showChoices(title, listOf("开启", "关闭"), 2) { applyTarget(it == 0) }
+    }
+
+    private fun renderSentry(recording: Boolean?) {
+        val chip = chips["sentry"] ?: return
+        chip.text.text = when (recording) {
+            true -> if (slim) "REC" else "录制中"
+            false -> "待机"
+            null -> "--"
+        }
+        val color = if (recording == true) cAccent else cDim
+        chip.text.setTextColor(color)
+        chip.icon?.setColorFilter(color)
+    }
+
+    private fun toggleFrontDefrost() = selectSwitch("前除霜", oem.current()?.frontDefrostOn, HvacCommand::FrontDefrost)
 
     private fun setFanDirection(direction: Int) {
-        if (moving) return
-        optDirection = direction
-        optDirectionAt = System.currentTimeMillis()
-        chipDirections.forEachIndexed { index, chip -> paintToggleChip(chip, index + 1 == direction) }
-        sendControl("hvac.fanDirection.set", "{\"direction\":$direction}")
-    }
-
-    private fun paintToggleChip(chip: TextView, on: Boolean) {
-        chip.setTextColor(if (on) cOnIcon else cDim)
-        (chip.background as? GradientDrawable)?.apply {
-            if (on) {
-                orientation = GradientDrawable.Orientation.TOP_BOTTOM
-                setColors(intArrayOf(cAccent, shade(cAccent, 0.72f)))
-                setStroke(0, 0)
-            } else {
-                setColor(cChipBg)
-                setStroke(d(1), cLine)
-            }
-        }
-    }
-
-    private fun toggleAcSwitch() {
-        if (moving) return
-        val on = if (fresh(optAcAt)) optAc == true else bool(lastReadings, "hvac.ac") == true
-        val next = !on
-        optAc = next
-        optAcAt = System.currentTimeMillis()
-        chipAc?.let { paintToggleChip(it, next) }
-        sendControl("hvac.ac.set", "{\"on\":$next}")
+        sendHvac(HvacCommand.Direction(direction), DIRECTIONS[direction - 1])
     }
 
     private fun toggleRecirculation() {
-        if (moving) return
-        val reported = number(lastReadings, "hvac.recirculation")?.let { it == 1.0 }
-        val inner = if (fresh(optRecircAt)) optRecirc == true else reported == true
-        val next = !inner
-        optRecirc = next
-        optRecircAt = System.currentTimeMillis()
-        chipRecirc?.text = if (next) "内循环" else "外循环"
-        sendControl("hvac.recirculation.set", "{\"mode\":\"${if (next) "inner" else "outer"}\"}")
+        val labels = listOf("内循环", "外循环")
+        showChoices("循环模式", labels, 2) { index ->
+            sendHvac(HvacCommand.Recirculation(index == 0), labels[index])
+        }
     }
 
     private fun adjustTemperature(delta: Double) {
-        if (moving) return
-        // Without a reported setpoint the first tap starts from a sane interior default instead of
-        // doing nothing.
-        val current = currentTemp ?: 24.0
-        val next = (current + delta).coerceIn(17.0, 33.0)
-        currentTemp = next
-        optTemp = next
-        optTempAt = System.currentTimeMillis()
-        tempValue?.text = format(next, 1)
-        sendControl("hvac.temperature.set", "{\"celsius\":${format(next, 1)}}")
+        val actual = oem.current()?.targetTemperatureC
+        val target = hvacSteps.temperatureTarget(actual, delta)
+        when {
+            target != null -> setTemperature(target)
+            actual == null -> chooseTemperature()
+            else -> feedback("温度可调范围为 17–33 ℃", panelWarning)
+        }
     }
 
-    private fun cycleSeatHeat(seat: String) {
-        if (moving) return
-        val level = number(lastReadings, "seat.$seat.heat")?.toInt() ?: 0
-        val next = (level + 1) % 4
-        sendControl("seat.heat.set", "{\"seat\":\"$seat\",\"level\":$next}")
+    private fun chooseTemperature() {
+        val count = ((HvacCommand.MAX_C - HvacCommand.MIN_C) / HvacCommand.STEP_C).toInt() + 1
+        val choices = List(count) { HvacCommand.MIN_C + it * HvacCommand.STEP_C }
+        showChoices("选择目标温度", choices.map { "${format(it, 1)}℃" }, 11) { setTemperature(choices[it]) }
     }
 
-    private fun cycleDriveMode() {
-        if (moving) return
-        // Cycle from what the user last saw, not from a null report, otherwise it sticks on mode 0.
-        val current = if (fresh(optDriveAt)) optDriveCode else string(lastReadings, "drive.modeCode")
-        val index = DRIVE_MODES.indexOfFirst { it.first == current }
-        val next = DRIVE_MODES[(index + 1).mod(DRIVE_MODES.size)]
-        optDriveCode = next.first
-        optDriveAt = System.currentTimeMillis()
-        driveLabel?.text = "驾驶 ${next.second}"
-        driveLabel?.setTextColor(cOnIcon)
-        (driveLabel?.parent as? View)?.background = controlBackground(true)
-        sendControl("drive.mode.set", "{\"mode\":\"${next.first}\"}")
-    }
-
-    private fun cycleSceneMode() {
-        if (moving) return
-        val current = if (fresh(optSceneAt)) optSceneCode else string(lastReadings, "scene.modeCode")
-        val index = SCENE_MODES.indexOfFirst { it.first == current }
-        val next = SCENE_MODES[(index + 1).mod(SCENE_MODES.size)]
-        optSceneCode = next.first
-        optSceneAt = System.currentTimeMillis()
-        val active = next.first != "off"
-        sceneLabel?.text = "场景 ${next.second}"
-        sceneLabel?.setTextColor(if (active) cOnIcon else cText)
-        (sceneLabel?.parent as? View)?.background = controlBackground(active)
-        sendControl("scene.mode.set", "{\"mode\":\"${next.first}\"}")
-    }
-
-    private fun cycleSeatVent(seat: String) {
-        if (moving) return
-        val level = number(lastReadings, "seat.$seat.vent")?.toInt() ?: 0
-        val next = (level + 1) % 4
-        sendControl("seat.vent.set", "{\"seat\":\"$seat\",\"level\":$next}")
-    }
-
-    private fun confirmTailgate() {
-        if (moving) return
-        AlertDialog.Builder(context)
-            .setTitle("尾门")
-            .setMessage("确认执行尾门动作？需要车辆处于 P 挡。")
-            .setPositiveButton("执行") { _, _ ->
-                sendControl("body.tailgate.set", "{\"action\":\"open\"}")
+    /** Each choice is explicit. Keep the picker inside this popup, including when parking is lost. */
+    private fun showChoices(title: String, labels: List<String>, columns: Int, select: (Int) -> Unit) {
+        val body = panelBody ?: return
+        if (body.childCount != 1 || !climateReady()) return
+        val picker = panelColumn()
+        val heading = picker.row(60)
+        heading.cell(panelText(title, 28).apply { typeface = Typeface.DEFAULT_BOLD })
+        heading.cell(panelText("点按即发送", 18, cDim), 120)
+        heading.cell(panelKey("取消") { closeChoices() }, 138)
+        val rows = labels.chunked(columns)
+        rows.forEachIndexed { line, group ->
+            val row = picker.row(144, when {
+                rows.size == 1 -> 150
+                line == 0 -> 36
+                else -> 14
+            })
+            group.forEachIndexed { column, label ->
+                row.cell(panelKey(label, if (columns == 2) 28 else 22) {
+                    if (picker.parent !== body || !climateReady()) return@panelKey
+                    closeChoices()
+                    select(line * columns + column)
+                }, gap = 8)
             }
-            .setNegativeButton("取消", null)
-            .show()
+        }
+        body.getChildAt(0).visibility = View.GONE
+        body.addView(picker, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
 
-    private fun sendControl(capabilityId: String, paramsJson: String) {
-        val appContext = context.applicationContext
-        worker.execute {
-            val commandId = runCatching { LingFansClient.execute(appContext, capabilityId, paramsJson) }.getOrNull()
+    private fun closeChoices() {
+        val body = panelBody ?: return
+        if (body.childCount == 2) {
+            body.removeViewAt(1)
+            body.getChildAt(0).visibility = View.VISIBLE
+        }
+    }
+
+    private fun setTemperature(target: Double) {
+        if (HvacCommand.temperatureC(target) == null) return
+        hvacSteps.setTemperatureTarget(target)
+        sendHvac(HvacCommand.Temperature(target), "设定 ${format(target, 1)}℃")
+    }
+
+    private var hvacRequest = 0L
+
+    private fun sendHvac(command: HvacCommand, label: String) {
+        if (!climateReady()) return
+        if (command is HvacCommand.Property && oem.current()?.supports(command) != true) {
+            feedback("原车状态已变化，请重新选择", panelWarning)
+            return
+        }
+        val request = ++hvacRequest
+        val status = actionStatus ?: return
+        feedback("$label · 请求中")
+        oem.sendAsync(command) { sent ->
             main.post {
-                // `SENT` only means the link accepted the request; the vehicle may still reject it.
-                actionStatus?.text = if (commandId != null) {
-                    "已受理 · 等待车辆执行"
-                } else {
-                    "未受理（被拒绝或链路不可用）"
-                }
-                actionStatus?.setTextColor(if (commandId != null) cAccent else RED)
+                if (!running || request != hvacRequest || status !== actionStatus) return@post
+                if (!sent) hvacSteps.reset()
+                if (sent) feedback("$label · 已发送，待原车确认", panelAccent)
+                else feedback("$label · 未确认，请查看原车空调", panelWarning)
             }
         }
     }
-
-    // ------------------------------------------------------------------ helpers
-
-    private val doorKeys = listOf(
-        "body.door.driver" to "左前",
-        "body.door.passenger" to "右前",
-        "body.door.rearLeft" to "左后",
-        "body.door.rearRight" to "右后",
-        "body.door.tailgate" to "后备箱",
-    )
-
-    /** A road speed must be 0..300 km/h; anything else is a raw counter, not a speed. */
-    private fun saneSpeed(value: Double?): Double? =
-        value?.takeIf { it >= 0.0 && it <= 300.0 }
-
-    private fun openDoors(readings: Map<String, LingFansReading>): List<String> =
-        doorKeys.filter { (key, _) -> number(readings, key) == 1.0 }.map { it.second }
-
-    /**
-     * `vehicle.gear` is a per-model raw code; when `vehicle.gearName` is missing this maps the two
-     * known families (星光 2024: P=10/R=14/N=13/D=12, 星光 S: P=3/R=2/N=0/D=1) so the chip does not
-     * flicker to `--` just because the translated field lagged.
-     */
-    private fun gearFromRaw(raw: Double?): String? {
-        val value = raw?.toInt() ?: return null
-        return when (value) {
-            10 -> "P"
-            14 -> "R"
-            13 -> "N"
-            12 -> "D"
-            3 -> "P"
-            2 -> "R"
-            1 -> "D"
-            else -> null
-        }
-    }
-
-    private fun reading(readings: Map<String, LingFansReading>, key: String): LingFansReading? {
-        val item = readings[key] ?: return null
-        return if (item.usable) item else null
-    }
-
-    private fun number(readings: Map<String, LingFansReading>, key: String): Double? =
-        when (val v = reading(readings, key)?.value) {
-            is Number -> v.toDouble()
-            is String -> v.toDoubleOrNull()
-            else -> null
-        }
-
-    private fun string(readings: Map<String, LingFansReading>, key: String): String? =
-        reading(readings, key)?.value?.toString()?.takeIf { it.isNotEmpty() }
-
-    /** Only a freshly confirmed value counts; `stale` must not drive a live state like charging. */
-    private fun boolOk(readings: Map<String, LingFansReading>, key: String): Boolean? {
-        val item = readings[key] ?: return null
-        if (item.status != "ok") return null
-        return when (val v = item.value) {
-            is Boolean -> v
-            is String -> v.equals("true", ignoreCase = true)
-            else -> null
-        }
-    }
-
-    private fun numberOk(readings: Map<String, LingFansReading>, key: String): Double? {
-        val item = readings[key] ?: return null
-        if (item.status != "ok") return null
-        return when (val v = item.value) {
-            is Number -> v.toDouble()
-            is String -> v.toDoubleOrNull()
-            else -> null
-        }
-    }
-
-    private fun stringOk(readings: Map<String, LingFansReading>, key: String): String? {
-        val item = readings[key] ?: return null
-        if (item.status != "ok") return null
-        return item.value?.toString()?.takeIf { it.isNotEmpty() }
-    }
-
-    private fun bool(readings: Map<String, LingFansReading>, key: String): Boolean? =
-        when (val v = reading(readings, key)?.value) {
-            is Boolean -> v
-            is String -> v.equals("true", ignoreCase = true)
-            else -> null
-        }
 
     private fun format(value: Double, decimals: Int): String =
         if (decimals == 0 && value == Math.floor(value) && !value.isInfinite()) {

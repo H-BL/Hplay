@@ -2,8 +2,13 @@ package com.hpplay.airplay
 
 import android.util.Log
 import com.hpplay.NANOS_PER_MILLISECOND
+import com.hpplay.airplay.mfi4.Mfi4Session
+import com.hpplay.airplay.mfi4.Mfi4SignerAdapter
+import com.hpplay.airplay.mfi4.MfiSigner
 import com.hpplay.mfi.MfiAuthenticator
 import com.hpplay.transport.BlockingDuplexByteStream
+import com.hpplay.ultra.UltraUiSync
+import com.hpplay.ultra.UltraVehicleState
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -49,6 +54,9 @@ interface AirPlayMediaHandler {
     fun onSessionClosed(session: AirPlaySession) {}
     fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {}
     fun onSetupResponseSent(session: AirPlaySession) {}
+    /** The vehicleStateProtocolInfo dictionary of the Ultra theme, once negotiated. */
+    fun vehicleStateInfo(): Map<String, Any?>? = null
+    fun onNowPlaying(session: AirPlaySession, state: com.hpplay.iap2.message.Iap2NowPlayingState?, artwork: ByteArray?) {}
 }
 
 /**
@@ -59,7 +67,7 @@ interface AirPlayMediaHandler {
  */
 class AirPlaySession(
     private val socket: Socket,
-    private val config: AirPlayConfig,
+    config: AirPlayConfig,
     private val identity: AirPlayIdentity,
     private val pairings: PairingStore,
     private val mfi: MfiAuthenticator?,
@@ -68,12 +76,15 @@ class AirPlaySession(
 ) : Closeable {
     internal val pairSetup = PairSetup(identity, pairings)
     internal val pairVerify = PairVerify(identity, pairings)
+    private var mfi4Session: Mfi4Session? = null
+    private val mfi4Signer: MfiSigner? by lazy { mfi?.let { Mfi4SignerAdapter(it) } }
     internal var cipher: ControlCipher? = null
     internal var encBuf = ByteArray(0)
     internal var deviceBtMac = ""
     internal val activeStreams = linkedSetOf<Int>()
 
     private val closed = AtomicBoolean(false)
+    internal val isClosed: Boolean get() = closed.get()
     /**
      * Monotonic timestamp of the last byte read from the phone on the control or event
      * connection. iOS keeps sending periodic feedback/keep-alive traffic even while the screen
@@ -81,6 +92,7 @@ class AirPlaySession(
      * dropped CarPlay) rather than "nothing on screen changed".
      */
     @Volatile private var lastInboundNs = System.nanoTime()
+    @Volatile private var lastKeepAliveNs = 0L
     private val notified = AtomicBoolean(false)
     private var eventServer: ServerSocket? = null
     private var eventSocket: Socket? = null
@@ -113,14 +125,101 @@ class AirPlaySession(
     val controllerId: String? get() = pairVerify.verifiedControllerId
     val sharedSecret: ByteArray? get() = pairVerify.shared?.copyOf()
 
+    // 不能在构造时或配对阶段消费兼容机会，首个 SETUP 或 /info 才选择一次画布。
+    private val controllerConfig = config
+    private val config by lazy {
+        controllerConfig.ultraRetry?.select(controllerConfig, controllerId) ?: controllerConfig
+    }
+    val ultraFallbackReason: String? get() = if (config !== controllerConfig) controllerConfig.ultraRetry?.reason else null
+    val advertisedMainSize: AirPlayWindowSize get() = AirPlayWindowSize(config.main.widthPixels, config.main.heightPixels)
+
     /** Whether this session offered iOS 26/27 video in car. */
-    internal val videoInCar: Boolean get() = config.videoInCar
+    internal val videoInCar: Boolean get() = controllerConfig.videoInCar
+
+    /** CarPlay Ultra theme: the iPhone proposed and SETUP enabled uiSync / vehicleStateProtocol. */
+    @Volatile internal var themeUiSyncOn: Boolean = false
+        private set
+    @Volatile internal var themeVehicleStateOn: Boolean = false
+        private set
+    internal val clusterDisplayUuid: String get() = config.clusterVideoUuid
+    private val mainUi by lazy { if (this.config.ordinaryMain) OrdinaryMainUiContext() else null }
+
+    @Volatile var mainViewArea: ScreenViewArea? = null
+        internal set
+
+    @Volatile var clusterViewArea: ScreenViewArea? = null
+        internal set
+    @Volatile private var lastMainInputNs = 0L
+    @Volatile private var lastClusterInputNs = 0L
+    val ordinaryMain: Boolean get() = config.ordinaryMain
+    val ultraFeaturesReady: Boolean get() = themeUiSyncOn && themeVehicleStateOn &&
+        (!ordinaryMain || mainUi?.enabled == true)
+    fun fullClusterOutput(decoded: AirPlayWindowSize?): Boolean {
+        val area = clusterViewArea ?: return false
+        val expected = config.cluster ?: return false
+        return area.fullFrame && decoded == area.content && area.content.width == expected.widthPixels &&
+            area.content.height == expected.heightPixels
+    }
+
+    internal fun recordScreenInput(type: Int, atNs: Long = System.nanoTime()) {
+        if (type == 110) lastMainInputNs = atNs else if (type == 111) lastClusterInputNs = atNs
+    }
+
+    fun inputDiagnostics(): String {
+        val now = System.nanoTime()
+        fun age(value: Long): Long? = if (value == 0L) null else (now - value) / 1_000_000L
+        return "mainInputAgeMs=${age(lastMainInputNs)} clusterInputAgeMs=${age(lastClusterInputNs)}"
+    }
+
+    private val mainTransition by lazy { MainWindowTransition(this.config) }
+    @Volatile private var phoneViewAreas = false
+    val mainTransitionEnabled: Boolean get() = mainTransition.enabled
+    val mainTransitionAttempted: Boolean get() = mainTransition.attempted
+    val mainTransitionSupported: Boolean get() = phoneViewAreas && themeUiSyncOn && themeVehicleStateOn
+    fun hasFullMainWindow(area: ScreenViewArea?): Boolean = mainTransition.fullWindow(area)
+
+    /** 本会话已收到过画面输入。静帧时 iPhone 可暂停编码，首帧事实比 3 秒时效更可靠。 */
+    val hasMainScreenInput: Boolean get() = lastMainInputNs > 0L
+    val hasClusterScreenInput: Boolean get() = lastClusterInputNs > 0L
+
+    private val mainRefreshRequests = mutableMapOf<Int, String>()
+
+    /** 仅用于启动阶段的有界空白恢复。重新声明 110，不能切换 111 的场景。 */
+    fun refreshOrdinaryMain(): Boolean = synchronized(eventWriteLock) {
+        if (isClosed || !ordinaryMain || !ultraFeaturesReady || !hasFullMainWindow(mainViewArea)) return false
+        for (command in AirPlayInfoPlist.mainRecoveryCommands(config, phoneViewAreas)) {
+            if (!sendCommandLocked(command)) return false
+            val type = command.getValue("type") as String
+            mainRefreshRequests[eventCseq] = type
+            debugLog("Ultra main refresh type=$type cseq=$eventCseq")
+        }
+        true
+    }
+
+    /** Called off the UI thread, after both decoders and the Ultra layout are live. */
+    fun requestMainWindow(expected: ScreenViewArea) = synchronized(eventWriteLock) {
+        if (isClosed || mainViewArea !== expected || eventSocket == null || eventCipher == null) return@synchronized
+        val command = mainTransition.claim(expected, mainTransitionSupported, eventCseq + 1) ?: return@synchronized
+        val sent = sendCommandLocked(command)
+        debugLog("Ultra main updateViewArea index=${config.mainWindowAreaIndex} written=$sent cseq=$eventCseq")
+    }
+
+    internal val ultraRequested: Boolean
+        get() = config.cluster != null && config.theme != null && config.ultraThemeProtocol
+
+    /** True once the iPhone drives the native CarPlay Ultra cluster theme via uiSync. */
+    val ultraThemeDriven: Boolean
+        get() = config.theme != null && themeUiSyncOn
 
     fun syncedNtp(): BigInteger = ntp.syncedNtp()
 
     /** Milliseconds since the phone last sent any control/event traffic. */
     fun inboundIdleMillis(): Long =
         (System.nanoTime() - lastInboundNs) / 1_000_000L
+
+    /** Milliseconds since the phone's low-power UDP keep-alive, or null when not negotiated/seen. */
+    fun keepAliveIdleMillis(): Long? =
+        if (lastKeepAliveNs > 0L) (System.nanoTime() - lastKeepAliveNs) / 1_000_000L else null
 
     internal fun logDebug(message: String) = debugLog(message)
 
@@ -177,7 +276,8 @@ class AirPlaySession(
             "Content-Type: $PLIST_CONTENT_TYPE\r\n" +
             "Content-Length: ${body.size}\r\n" +
             "CSeq: $eventCseq\r\n\r\n"
-        trace("airplay event tx headers=$head bodyHex=${body.toHex()}")
+        if (command["type"] == "showUI") trace("airplay event tx showUI cseq=$eventCseq bytes=${body.size}")
+        else trace("airplay event tx headers=$head bodyHex=${body.toHex()}")
         return try {
             val bytes = cipher.encrypt(head.toByteArray(Charsets.US_ASCII) + body)
             val output = socket.getOutputStream()
@@ -213,6 +313,24 @@ class AirPlaySession(
     fun sendKnob(state: AirPlayKnobState, momentary: Boolean = true) {
         sendHidReport(AirPlayHid.KNOB_HID_UID, AirPlayHid.knobReport(state))
         if (momentary) sendHidReport(AirPlayHid.KNOB_HID_UID, AirPlayHid.knobReport(AirPlayKnobState()))
+    }
+
+    /**
+     * Steering-wheel page key -> CarPlay Ultra cluster-knob HID report. The iPhone consumes a
+     * non-zero wheel axis as "switch the cluster centre content" and expects a rest report after.
+     */
+    fun sendClusterKnobTurn(direction: Int): Boolean {
+        val turn = if (direction < 0) -1 else 1
+        val sent = sendHidReport(
+            AirPlayHid.CLUSTER_KNOB_HID_UID,
+            AirPlayHid.knobReport(AirPlayKnobState(wheel = turn)),
+        )
+        val rest = sendHidReport(
+            AirPlayHid.CLUSTER_KNOB_HID_UID,
+            AirPlayHid.knobReport(AirPlayKnobState()),
+        )
+        Log.i(TAG, "airplay cluster knob turn=$turn sent=$sent rest=$rest")
+        return sent && rest
     }
 
     fun sendKnobSelect(down: Boolean) =
@@ -332,10 +450,9 @@ class AirPlaySession(
                         "airplay rx ${request.method} ${request.path} cseq=$cseq body=${request.body.size}",
                         showInDebugOverlay,
                     )
-                    trace(
-                        "airplay control rx headers=${request.headers} " +
-                            "bodyHex=${request.body.toHex()}",
-                    )
+                    if (!controllerConfig.ordinaryMain || (!path.endsWith("/info") && !request.isCommand())) {
+                        trace("airplay control rx headers=${request.headers} bodyHex=${request.body.toHex()}")
+                    }
                     val response = try {
                         handle(request)
                     } catch (error: Exception) {
@@ -383,28 +500,24 @@ class AirPlaySession(
 
         val path = request.path.lowercase()
         return when {
-            path.endsWith("/pair-setup") -> RtspMessage.Response(
-                headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
-                body = pairSetup.handle(request.body),
-            )
+            path.endsWith("/pair-setup") -> handlePairSetup(request)
             path.endsWith("/pair-verify") -> RtspMessage.Response(
                 headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
                 body = pairVerify.handle(request.body),
             )
-            path.endsWith("/auth-setup") -> {
-                val body = mfi?.let { MfiSapAuthSetup.handle(request.body, it) }
-                if (body == null) RtspMessage.Response(status = 400)
-                else RtspMessage.Response(headers = mapOf("Content-Type" to OCTET_CONTENT_TYPE), body = body)
-            }
+            path.endsWith("/auth-setup") -> handleAuthSetup(request)
             path.endsWith("/info") -> {
-                val info = AirPlayInfoPlist.build(config)
+                val info = AirPlayInfoPlist.build(
+                    config,
+                    uiSyncOn = themeUiSyncOn,
+                    vehicleStateOn = themeVehicleStateOn,
+                    vehicleStateInfo = if (themeVehicleStateOn) media.vehicleStateInfo() else null,
+                    uiContextOn = mainUi?.enabled,
+                )
                 if (request.body.isNotEmpty()) {
-                    val requestInfo = try {
-                        BplistCodec.decode(request.body).toString()
-                    } catch (_: Exception) {
-                        "<unparseable ${request.body.size} bytes>"
-                    }
-                    debugLog("airplay /info request=$requestInfo")
+                    val requestInfo = runCatching { asMap(BplistCodec.decode(request.body)) }.getOrNull()
+                    if (requestInfo != null) mainUi?.info(requestInfo)
+                    debugLog("airplay /info request keys=${requestInfo?.keys} uiContext=${mainUi?.enabled}")
                 }
                 Log.i(
                     TAG,
@@ -416,13 +529,17 @@ class AirPlaySession(
                     "airplay /info audio=${if (config.wirelessAudio) "wireless PCM+Opus" else "wired PCM"} " +
                         "microphone=${config.microphone}",
                 )
+                debugLog(
+                    "airplay /info ultra theme=${config.theme != null} uiSync=$themeUiSyncOn " +
+                        "vehicleState=$themeVehicleStateOn panels=${info.containsKey("displayPanels")}",
+                )
                 debugLog("airplay /info displays=${info["displays"]}")
                 RtspMessage.Response(
                     headers = mapOf("Content-Type" to PLIST_CONTENT_TYPE),
                     body = BplistCodec.encode(info),
                 )
             }
-            request.method == "POST" && path.endsWith("/command") -> handleCommand(request)
+            request.isCommand() -> handleCommand(request)
             request.method == "POST" && path.endsWith("/feedback") -> {
                 val body = media.onFeedback(this)
                 if (body == null) {
@@ -438,8 +555,84 @@ class AirPlaySession(
         }
     }
 
+    private fun handlePairSetup(request: RtspMessage.Request): RtspMessage.Response {
+        val session = mfi4Session
+        val signer = mfi4Signer
+        // After MFi4 auth-setup the phone may tunnel pair-setup through MFi4 frames; plain TLV8
+        // bodies still go to the regular pair-setup responder.
+        if (session == null || signer == null || com.hpplay.airplay.mfi4.Mfi4Wire.peek(request.body) == null) {
+            return RtspMessage.Response(
+                headers = mapOf("Content-Type" to PAIRING_CONTENT_TYPE),
+                body = pairSetup.handle(request.body),
+            )
+        }
+        val body = session.handle(request.body, signer) { data -> pairSetup.handle(data) }
+        debugLog("airplay mfi4 pair-setup rx=${request.body.size} tx=${body?.size ?: 0}")
+        return if (body == null) RtspMessage.Response(status = 400)
+        else RtspMessage.Response(headers = mapOf("Content-Type" to OCTET_CONTENT_TYPE), body = body)
+    }
+
+    private fun handleAuthSetup(request: RtspMessage.Request): RtspMessage.Response {
+        val appleAt = parseHeaderNumber(request.headers["x-apple-at"])
+        if (appleAt == MFI4_AUTH_TYPE) {
+            val signer = mfi4Signer
+            if (signer == null) {
+                Log.w(TAG, "airplay mfi4 auth-setup ignored: no MFi authenticator")
+                return RtspMessage.Response(status = 400)
+            }
+            val session = mfi4Session ?: Mfi4Session().also { mfi4Session = it }
+            val transcript = parseHeaderNumber(request.headers["x-apple-pairingtranscript"])
+            if (transcript != null && transcript != 0L) session.bindsPairing = true
+            val tunnel: (ByteArray) -> ByteArray? = { shown ->
+                val proofs = pairVerify.transcriptProofs()
+                if (proofs == null || shown.size < proofs.first.size ||
+                    !shown.copyOfRange(0, proofs.first.size).contentEquals(proofs.first)
+                ) {
+                    null
+                } else {
+                    proofs.second
+                }
+            }
+            val body = session.handle(request.body, signer, tunnel)
+            debugLog(
+                "airplay mfi4 auth-setup rx=${request.body.size} tx=${body?.size ?: 0} " +
+                    "bind=${session.bindsPairing}",
+            )
+            return if (body == null) RtspMessage.Response(status = 400)
+            else RtspMessage.Response(headers = mapOf("Content-Type" to OCTET_CONTENT_TYPE), body = body)
+        }
+        val body = mfi?.let { MfiSapAuthSetup.handle(request.body, it) }
+        return if (body == null) RtspMessage.Response(status = 400)
+        else RtspMessage.Response(headers = mapOf("Content-Type" to OCTET_CONTENT_TYPE), body = body)
+    }
+
+    private fun parseHeaderNumber(value: String?): Long? {
+        val text = value?.trim() ?: return null
+        return if (text.startsWith("0x", ignoreCase = true)) {
+            text.substring(2).toLongOrNull(16)
+        } else {
+            text.toLongOrNull()
+        }
+    }
+
+    private fun flushMainUi() {
+        val context = mainUi ?: return
+        synchronized(eventWriteLock) {
+            if (isClosed || eventCipher == null || eventSocket == null) return
+            context.flush { command ->
+                val sent = sendCommandLocked(command)
+                debugLog("airplay uiContext showUI type=110 sent=$sent cseq=$eventCseq")
+                sent
+            }
+        }
+    }
+
     private fun notifySetupResponseSent() {
         try {
+            if (STREAM_TYPE_MAIN_SCREEN in activeStreams) {
+                mainUi?.mainStreamReady()
+                flushMainUi()
+            }
             media.onSetupResponseSent(this)
         } catch (error: Exception) {
             Log.w(TAG, "airplay SETUP response callback failed", error)
@@ -502,12 +695,29 @@ class AirPlaySession(
         if (config.hevc) features.add("hevc")
         features.add("iAPChannel")
         features.add("viewAreas")
-        if (config.cluster != null) features.add("altScreen")
         val proposed = dict["features"] as? List<*>
+        // 只在普通中控 + Ultra 下配套协商。兼容主题与经典地图仍使用原有能力集合。
+        val altScreen = mainUi?.negotiate(proposed.orEmpty()) ?: (config.cluster != null)
+        if (altScreen) features.add(OrdinaryMainUiContext.ALT_SCREEN)
+        if (mainUi?.enabled == true) features.add(OrdinaryMainUiContext.FEATURE)
+        phoneViewAreas = proposed.orEmpty().contains("viewAreas")
         if (config.videoInCar && proposed.orEmpty().contains(VideoInCar.FEATURE)) features.add(VideoInCar.FEATURE)
         val videoPlaybackEnabled = VideoInCar.FEATURE in features
         val videoDelivery = videoPlaybackAvailability.setFeatureEnabled(videoPlaybackEnabled)
         debugLog("airplay video playback negotiated=$videoPlaybackEnabled availability=$videoDelivery")
+        if (config.theme != null && config.ultraThemeProtocol) {
+            // CarPlay Ultra desktop: only enable what the iPhone itself proposes; /info then
+            // carries uiSyncInfo / vehicleStateProtocolInfo and the theme display plugins.
+            themeVehicleStateOn = proposed.orEmpty().contains(UltraVehicleState.FEATURE)
+            themeUiSyncOn = altScreen && proposed.orEmpty().contains(UltraUiSync.FEATURE)
+            if (themeVehicleStateOn) features.add(UltraVehicleState.FEATURE)
+            if (themeUiSyncOn) features.add(UltraUiSync.FEATURE)
+            debugLog(
+                "airplay ultra theme uiSync=$themeUiSyncOn vehicleState=$themeVehicleStateOn " +
+                    "uiContext=${mainUi?.enabled} altScreen=$altScreen " +
+                    "proposed=${proposed.orEmpty().joinToString(",")}",
+            )
+        }
         response["enabledFeatures"] = features
         return RtspMessage.Response(
             headers = mapOf("Content-Type" to PLIST_CONTENT_TYPE),
@@ -523,6 +733,14 @@ class AirPlaySession(
             debugLog("airplay SETUP stream type=$type payload=$stream")
             when (type) {
                 STREAM_TYPE_MAIN_SCREEN, STREAM_TYPE_ALT_SCREEN -> {
+                    if (ordinaryMain) {
+                        if (type == STREAM_TYPE_ALT_SCREEN && mainUi?.enabled != true) continue
+                        val expected = if (type == STREAM_TYPE_MAIN_SCREEN) AirPlayInfoPlist.MAIN_UUID else clusterDisplayUuid
+                        if (stream.containsKey("uuid") && !expected.equals(stream["uuid"] as? String, ignoreCase = true)) {
+                            debugLog("airplay ignored mismatched display UUID type=$type")
+                            continue
+                        }
+                    }
                     val port = media.onScreen(this, type, stream)
                     debugLog("airplay screen stream type=$type dataPort=${port ?: "rejected"}")
                     if (port != null) {
@@ -559,6 +777,17 @@ class AirPlaySession(
         return result
     }
 
+    private fun RtspMessage.Request.isCommand(): Boolean =
+        method == "POST" && path.substringBefore('?').endsWith("/command", ignoreCase = true)
+
+    /** 手机可以从事件通道发来主屏建议。先回当前 CSeq，再向手机请求显示。 */
+    internal fun handleEventRequest(request: RtspMessage.Request, reply: (ByteArray) -> Unit) {
+        val command = request.isCommand()
+        val response = if (command) handleCommand(request) else RtspMessage.Response(status = 200)
+        reply(RtspMessage.buildResponse(request, response))
+        if (command) flushMainUi()
+    }
+
     private fun handleCommand(request: RtspMessage.Request): RtspMessage.Response {
         val body = try {
             asMap(BplistCodec.decode(request.body)) ?: emptyMap()
@@ -591,6 +820,7 @@ class AirPlaySession(
                 }
             debugLog("airplay modesChanged resources=${resources ?: "missing"}")
         }
+        if (type == "suggestUI" || type == "changeUIContext") mainUi?.receive(type, params)
         listener.onCommand(this, type, params)
         return RtspMessage.Response(status = 200)
     }
@@ -614,6 +844,7 @@ class AirPlaySession(
         )
         trace("airplay TEARDOWN raw${request.body.size}Hex=${request.body.toHex()}")
 
+        if (types.isEmpty() || STREAM_TYPE_MAIN_SCREEN in types) mainUi?.mainStreamClosed()
         if (types.isEmpty()) {
             activeStreams.toList().forEach { media.onTeardown(this, it) }
             activeStreams.clear()
@@ -646,6 +877,10 @@ class AirPlaySession(
         while (!closed.get()) {
             try {
                 socket.receive(DatagramPacket(buffer, buffer.size))
+                // Low-power keep-alive datagrams are the phone's 5-second liveness heartbeat.
+                // Track them separately: a live UDP heartbeat proves the radio path is alive,
+                // while control/event idleness still detects a wedged CarPlay session.
+                lastKeepAliveNs = System.nanoTime()
             } catch (_: Exception) {
                 if (closed.get()) return
             }
@@ -705,6 +940,7 @@ class AirPlaySession(
             synchronized(eventWriteLock) {
                 sendPendingNightModeLocked()
             }
+            flushMainUi()
             val videoDelivery = videoPlaybackAvailability.setEventReady(true)
             debugLog("airplay video event ready availability=$videoDelivery")
             runEventRead(socket)
@@ -740,19 +976,25 @@ class AirPlaySession(
                 val parsed = RtspMessage.parseMessages(plaintext)
                 plaintext = parsed.rest
                 for (message in parsed.messages) {
-                    if (message.method.startsWith("RTSP/") || message.method.startsWith("HTTP/")) continue
+                    if (message.method.startsWith("RTSP/") || message.method.startsWith("HTTP/")) {
+                        if (ordinaryMain) message.headers["cseq"]?.toIntOrNull()?.let { seq ->
+                            val type = synchronized(eventWriteLock) { mainRefreshRequests.remove(seq) }
+                            if (type != null) debugLog("Ultra main refresh type=$type response=${message.path.toIntOrNull()} cseq=$seq")
+                        }
+                        if (mainTransition.attempted) mainTransition.response(message)?.let { status ->
+                            debugLog("Ultra main updateViewArea response=$status cseq=${message.headers["cseq"]}")
+                        }
+                        continue
+                    }
                     debugLog(
-                        "airplay event rx ${message.method} ${message.path} cseq=${message.headers["cseq"] ?: "-"} body=${message.body.size}",
+                        "airplay event rx ${message.method} command=${message.isCommand()} " +
+                            "cseq=${message.headers["cseq"] ?: "-"} body=${message.body.size}",
                     )
-                    val response = RtspMessage.buildResponse(message, RtspMessage.Response(status = 200))
-                    trace(
-                        "airplay event rx headers=${message.headers} " +
-                            "bodyHex=${message.body.toHex()}",
-                    )
-                    trace("airplay event tx wireHex=${response.toHex()}")
-                    synchronized(eventWriteLock) {
-                        output.write(cipher.encrypt(response))
-                        output.flush()
+                    handleEventRequest(message) { response ->
+                        synchronized(eventWriteLock) {
+                            output.write(cipher.encrypt(response))
+                            output.flush()
+                        }
                     }
                 }
             }
@@ -779,6 +1021,7 @@ class AirPlaySession(
         const val PLIST_CONTENT_TYPE = "application/x-apple-binary-plist"
         const val PAIRING_CONTENT_TYPE = "application/pairing+tlv8"
         const val OCTET_CONTENT_TYPE = "application/octet-stream"
+        const val MFI4_AUTH_TYPE = 0x20L
 
         const val STREAM_TYPE_MAIN_SCREEN = 110
         const val STREAM_TYPE_ALT_SCREEN = 111

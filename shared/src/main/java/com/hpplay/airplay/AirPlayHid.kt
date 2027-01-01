@@ -24,6 +24,7 @@ object AirPlayHid {
     const val KNOB_HID_UID = 0x2a2a2a2b
     const val MEDIA_HID_UID = 0x2a2a2a2c
     const val TELEPHONY_HID_UID = 0x2a2a2a2d
+    const val CLUSTER_KNOB_HID_UID = 0x2a2a2a2e
 
     private const val TOUCH_CONTACTS = 2
     private const val BYTES_PER_FINGER = 6
@@ -33,6 +34,9 @@ object AirPlayHid {
 
     fun knobHidDevice(displayUuid: String): Map<String, Any?> =
         hidDeviceEntry(KNOB_HID_UID, "Hplay Knob", knobDescriptor, displayUuid)
+
+    fun clusterKnobHidDevice(displayUuid: String): Map<String, Any?> =
+        hidDeviceEntry(CLUSTER_KNOB_HID_UID, "Hplay Cluster Knob", knobDescriptor, displayUuid)
 
     fun mediaHidDevice(displayUuid: String): Map<String, Any?> =
         hidDeviceEntry(MEDIA_HID_UID, "Hplay Media", mediaDescriptor, displayUuid)

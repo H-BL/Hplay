@@ -13,6 +13,43 @@ import java.util.concurrent.atomic.AtomicLong
 
 enum class VideoCodec { H264, H265 }
 
+/** Optional, in-band VideoConfig geometry. Unknown or malformed metadata must not stop decoding. */
+data class ScreenViewArea(
+    val coded: AirPlayWindowSize,
+    val x: Int,
+    val y: Int,
+    val content: AirPlayWindowSize,
+) {
+    val fullFrame: Boolean get() = x == 0 && y == 0 && content == coded
+
+    // Only classify the known fixed center panel. A user-defined inset or codec alignment
+    // is not evidence that the phone kept the signed theme's layout.
+    fun fixedCenterInLargerFrame(reference: AirPlayWindowSize): Boolean =
+        x == 0 && y == 0 && content == reference && coded.width == reference.width &&
+            coded.height - reference.height >= 16
+
+    override fun toString() = "coded=${coded.width}x${coded.height} viewArea=${content.width}x${content.height}@$x,$y"
+
+    companion object {
+        fun parse(header: ByteArray): ScreenViewArea? {
+            if (header.size != 128 || header[4].toInt() != 1) return null
+            fun pixel(offset: Int): Int? {
+                val value = Float.fromBits(readU32Le(header, offset))
+                if (!value.isFinite() || value !in 0f..16384f || value != value.toInt().toFloat()) return null
+                return value.toInt()
+            }
+            val cw = pixel(0x10) ?: return null
+            val ch = pixel(0x14) ?: return null
+            val x = pixel(0x20) ?: return null
+            val y = pixel(0x24) ?: return null
+            val w = pixel(0x28) ?: return null
+            val h = pixel(0x2c) ?: return null
+            if (w == 0 || h == 0 || x + w > cw || y + h > ch) return null
+            return ScreenViewArea(AirPlayWindowSize(cw, ch), x, y, AirPlayWindowSize(w, h))
+        }
+    }
+}
+
 /**
  * Receives one CarPlay screen stream on a TCP data port.
  *
@@ -22,9 +59,11 @@ enum class VideoCodec { H264, H265 }
  */
 class ScreenStream(private val key: ByteArray) : Closeable {
     interface Listener {
+        fun onViewArea(area: ScreenViewArea?) {}
         fun onCodec(codec: VideoCodec) {}
         fun onConfig(codecData: ByteArray) {}
         fun onFrame(naluBytes: ByteArray) {}
+        fun onFrame(naluBytes: ByteArray, senderPtsUs: Long) = onFrame(naluBytes)
         fun onClosed(cause: Throwable?) {}
     }
 
@@ -100,7 +139,10 @@ class ScreenStream(private val key: ByteArray) : Closeable {
                         "head=${payload.hexPrefix(16)}",
                     )
                 }
-                listener.onFrame(ScreenCodec.lengthPrefixedToAnnexB(payload, nalLengthSize))
+                listener.onFrame(
+                    ScreenCodec.lengthPrefixedToAnnexB(payload, nalLengthSize),
+                    ScreenPresentationTime.fromHeader(header),
+                )
             }
             OP_VIDEO_CONFIG -> {
                 val (codec, codecData) = ScreenCodec.detectConfig(body)
@@ -109,6 +151,7 @@ class ScreenStream(private val key: ByteArray) : Closeable {
                 require(codecData.size > lengthOffset) { "Truncated video configuration" }
                 nalLengthSize = (codecData[lengthOffset].toInt() and 3) + 1
                 require(nalLengthSize != 3) { "Reserved NAL length size" }
+                listener.onViewArea(ScreenViewArea.parse(header))
                 listener.onCodec(codec)
                 listener.onConfig(codecData)
             }

@@ -19,6 +19,9 @@ object AirPlayInfoPlist {
 
     private const val VIEW_AREA_ANIMATION_MILLIS = 300
 
+    private const val APPEARANCE_SETTING_USER = 1
+    private const val THEME_CENTER_UUID = "Center_Display"
+    private const val THEME_CLUSTER_UUID = "Cluster_Display"
     private const val STREAM_TYPE_MAIN_SCREEN = 110
     private const val STREAM_TYPE_ALT_SCREEN = 111
     private const val DISPLAY_FEATURE_KNOBS = 0x02
@@ -33,11 +36,28 @@ object AirPlayInfoPlist {
     private const val PRIORITY_NICE_TO_HAVE = 100
     private const val CONSTRAINT_ANYTIME = 100
 
-    fun build(config: AirPlayConfig): Map<String, Any?> {
-        val displays = arrayListOf<Any?>(
-            displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID),
+    fun build(
+        config: AirPlayConfig,
+        uiSyncOn: Boolean = false,
+        vehicleStateOn: Boolean = false,
+        vehicleStateInfo: Map<String, Any?>? = null,
+        // null 是 SETUP 前的能力查询；false 表示手机没有同时接受两项显示能力。
+        uiContextOn: Boolean? = null,
+    ): Map<String, Any?> {
+        val theme = config.theme
+        val mainUuid = theme?.mainDisplayUuid ?: MAIN_UUID
+        val clusterUuid = config.clusterVideoUuid
+        val ordinary = config.ordinaryMain
+        val alt = config.cluster?.takeUnless { ordinary && uiContextOn == false }
+        val hasPanels = alt != null && (!ordinary || uiContextOn == null || uiSyncOn)
+        val displays = arrayListOf(
+            displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, mainUuid, theme != null, config.nightMode,
+                indexed = ordinary && uiContextOn == true && uiSyncOn),
         )
-        config.cluster?.let { displays.add(displayEntry(it, STREAM_TYPE_ALT_SCREEN, ALT_UUID)) }
+        alt?.let {
+            displays.add(displayEntry(it, STREAM_TYPE_ALT_SCREEN, clusterUuid, theme != null, config.nightMode,
+                areaId = theme?.clusterDisplayUuid ?: clusterUuid))
+        }
 
         val info = linkedMapOf<String, Any?>(
             "sourceVersion" to config.sourceVersion,
@@ -61,14 +81,38 @@ object AirPlayInfoPlist {
                 config.wirelessAudio,
             )
         }
+        // Keep the legacy feature list stable. Ultra capabilities are negotiated in SETUP and
+        // described by a later /info; advertising them here makes some CarKit versions reject the
+        // initial display tree before Ultra negotiation has even happened.
         info["extendedFeatures"] = listOf("vocoderInfo", "enhancedRequestCarUI")
         info["displays"] = displays
-        info["hidDevices"] = listOf(
-            AirPlayHid.touchHidDevice(config.main.widthPixels, config.main.heightPixels, MAIN_UUID),
-            AirPlayHid.knobHidDevice(MAIN_UUID),
-            AirPlayHid.mediaHidDevice(MAIN_UUID),
-            AirPlayHid.telephonyHidDevice(MAIN_UUID),
+        // 参考 xcertplay iAP2-rewrite 662e9c13：主屏不挂主题插件，只有仪表插件管理 111。
+        if (theme != null && hasPanels) {
+            info["displayPanels"] = listOf(
+                panelEntry(displays[0], config.mainPanelUid, ordinary, pluginUid = null),
+                panelEntry(displays[1], clusterUuid, ordinary, pluginUid = theme.clusterDisplayUuid),
+            )
+        }
+        if (ordinary && uiContextOn == true) {
+            info["uiContextLastOnDisplayURLs"] = emptyList<String>()
+            info["uiContextNowOnDisplayURLs"] = listOfNotNull(config.main.initialUrl)
+        }
+        val hidDevices = arrayListOf(
+            AirPlayHid.touchHidDevice(config.main.widthPixels, config.main.heightPixels, mainUuid),
+            AirPlayHid.knobHidDevice(mainUuid),
+            AirPlayHid.mediaHidDevice(mainUuid),
+            AirPlayHid.telephonyHidDevice(mainUuid),
         )
+        if (theme != null && hasPanels && config.ultraThemeProtocol) {
+            hidDevices.add(AirPlayHid.clusterKnobHidDevice(clusterUuid))
+        }
+        info["hidDevices"] = hidDevices
+        if (theme != null) {
+            if (uiSyncOn && (!ordinary || hasPanels)) info["uiSyncInfo"] = emptyMap<String, Any?>()
+            if (vehicleStateOn && vehicleStateInfo != null) {
+                info["vehicleStateProtocolInfo"] = vehicleStateInfo
+            }
+        }
         if (config.icons.isNotEmpty()) {
             info["oemIconVisible"] = true
             info["oemIconLabel"] = config.oemLabel
@@ -166,7 +210,15 @@ object AirPlayInfoPlist {
         )
     }
 
-    private fun displayEntry(display: AirPlayDisplayConfig, type: Int, uuid: String): Map<String, Any?> {
+    private fun displayEntry(
+        display: AirPlayDisplayConfig,
+        type: Int,
+        uuid: String,
+        themed: Boolean = false,
+        night: Boolean = false,
+        areaId: String = uuid,
+        indexed: Boolean = false,
+    ): Map<String, Any?> {
         val widthPhysical = AirPlayDisplaySettings.sanitizeReportedPhysicalMm(
             display.widthPhysicalMm ?: AirPlayDisplaySettings.DEFAULT_WIDTH_PHYSICAL_MM,
         )
@@ -188,16 +240,74 @@ object AirPlayInfoPlist {
             "heightPhysical" to heightPhysical,
             "features" to (DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH or DISPLAY_FEATURE_KNOBS),
             "primaryInputDevice" to display.primaryInputDevice,
+            // Apple's Ultra theme agent (44C9FA31EC) requires cornerMasks = false; sending true
+            // or omitting the key can wedge the iOS Ultra UI agent and time out every reconnect.
+            "cornerMasks" to false,
+            "adjacentViewAreas" to emptyList<Any>(),
+            // Initial day/night appearance per display (LIVI info.rs): mode 0 = day, 1 = night;
+            // setting 1 = user (the head unit decides day/night and pushes later changes).
+            "uiAppearanceMode" to if (night) 1 else 0,
+            "uiAppearanceSetting" to APPEARANCE_SETTING_USER,
+            "mapAppearanceMode" to if (night) 1 else 0,
+            "mapAppearanceSetting" to APPEARANCE_SETTING_USER,
         )
 
         // Several areas let CarPlay move between them (another dock edge) with updateViewArea,
         // without reconnecting. A display with no custom areas advertises one full-panel area.
         val areas = display.viewAreas?.takeIf { it.isNotEmpty() }
-        entry["viewAreas"] = areas?.map { areaDict(display, it) } ?: listOf(areaDict(display, null))
+        if (indexed) {
+            entry["widthPixelsMax"] = display.widthPixels
+            entry["heightPixelsMax"] = display.heightPixels
+        }
+        entry["viewAreas"] = (areas ?: listOf(null)).mapIndexed { index, area ->
+            val view = areaDict(display, area, areaId, themed)
+            if (!indexed) view else view + mapOf("viewAreaIndex" to index, "viewAreaStatusBarEdge" to (area?.dockEdge ?: 0))
+        }
         entry["initialViewArea"] = if (areas == null) 0 else display.initialViewArea.coerceIn(0, areas.lastIndex)
         if (areas != null && areas.size > 1) entry["viewAreaTransitionControl"] = true
         if (display.initialUrl != null) entry["initialURL"] = display.initialUrl
         return entry
+    }
+
+    /** 已经解码出全尺寸纯色帧时，单独请求关键帧可能只会重复同一张空白画面。 */
+    internal fun mainRecoveryCommands(config: AirPlayConfig, viewAreas: Boolean): List<Map<String, Any?>> {
+        if (!config.ordinaryMain) return emptyList()
+        if (!viewAreas) return listOf(mainScreenKeyFrameCommand())
+        val display = displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID,
+            themed = true, night = config.nightMode, indexed = true)
+        val areas = display.getValue("viewAreas") as List<*>
+        return listOf(
+            linkedMapOf("type" to "updateDisplayInfo", "params" to display),
+            viewAreaCommand(display.getValue("initialViewArea") as Int, areas.size),
+            mainScreenKeyFrameCommand(),
+        )
+    }
+
+    private fun panelEntry(
+        display: Map<String, Any?>, panelUid: String, ordinary: Boolean, pluginUid: String?,
+    ): Map<String, Any?> {
+        val uuid = display.getValue("uuid") as String
+        val streams = listOf(linkedMapOf("originXPixels" to 0, "originYPixels" to 0, "uuid" to uuid, "zIndex" to 0))
+        val properties = when {
+            display["type"] == STREAM_TYPE_MAIN_SCREEN -> if (ordinary) listOf("CarPlay") else emptyList()
+            ordinary -> listOf("Instrument Cluster", "Map", "showsInstruments")
+            else -> listOf("showsInstruments")
+        }
+        return linkedMapOf<String, Any?>(
+            "uid" to panelUid,
+            "widthPixels" to display["widthPixels"],
+            "heightPixels" to display["heightPixels"],
+            "widthPhysical" to display["widthPhysical"],
+            "heightPhysical" to display["heightPhysical"],
+            "properties" to properties,
+            "initialVideoStreams" to streams,
+        ).apply {
+            if (pluginUid != null) {
+                // 保留兼容配置和地图直投已使用的 videoStreams 字符串数组。
+                val binding = if (ordinary) "managedVideoStreams" to streams else "videoStreams" to listOf(uuid)
+                put("displayPlugins", listOf(linkedMapOf("uid" to pluginUid, binding)))
+            }
+        }
     }
 
     /**
@@ -215,7 +325,12 @@ object AirPlayInfoPlist {
         ),
     )
 
-    private fun areaDict(display: AirPlayDisplayConfig, area: AirPlayViewArea?): Map<String, Any?> {
+    private fun areaDict(
+        display: AirPlayDisplayConfig,
+        area: AirPlayViewArea?,
+        uuid: String,
+        themed: Boolean,
+    ): Map<String, Any?> {
         // The session SETUP response enables "viewAreas", so /info must always describe one.
         // A display without custom insets uses the full panel for both the view and safe areas; an
         // explicit area replaces the display's view insets and clips its safe area.
@@ -232,21 +347,38 @@ object AirPlayInfoPlist {
             "originYPixels" to view.top,
         )
         area?.dockEdge?.let { result["viewAreaStatusBarEdge"] = it }
-        val displaySafe = display.safeArea ?: AirPlayInsets()
-        val safe = if (area == null) displaySafe else AirPlayInsets(
-            top = maxOf(displaySafe.top, view.top),
-            bottom = maxOf(displaySafe.bottom, view.bottom),
-            left = maxOf(displaySafe.left, view.left),
-            right = maxOf(displaySafe.right, view.right),
-        )
-        val safeArea = linkedMapOf<String, Any?>(
-            "widthPixels" to (width - safe.left - safe.right),
-            "heightPixels" to (height - safe.top - safe.bottom),
-            "originXPixels" to safe.left,
-            "originYPixels" to safe.top,
-            "drawUIOutsideSafeArea" to (display.safeAreaDrawOutside ?: true),
-        )
-        result["safeArea"] = safeArea
+        // Canonical Ultra keys (LIVI info.rs): every view area declares both flags; the iPhone
+        // Ultra agent expects them on the Center_Display / Cluster_Display panels.
+        result["viewAreaTransitionControl"] = false
+        result["viewAreaSupportsFocusTransfer"] = false
+        val canonical = themed && (uuid == THEME_CENTER_UUID || uuid == THEME_CLUSTER_UUID)
+        result["safeArea"] = if (canonical) {
+            // Full-rectangle safe area without user insets, as LIVI reports: Center_Display adds
+            // drawUIOutsideSafeArea = false, Cluster_Display omits the flag entirely.
+            linkedMapOf<String, Any?>(
+                "widthPixels" to width,
+                "heightPixels" to height,
+                "originXPixels" to 0,
+                "originYPixels" to 0,
+            ).apply {
+                if (uuid == THEME_CENTER_UUID) this["drawUIOutsideSafeArea"] = false
+            }
+        } else {
+            val displaySafe = display.safeArea ?: AirPlayInsets()
+            val safe = if (area == null) displaySafe else AirPlayInsets(
+                top = maxOf(displaySafe.top, view.top),
+                bottom = maxOf(displaySafe.bottom, view.bottom),
+                left = maxOf(displaySafe.left, view.left),
+                right = maxOf(displaySafe.right, view.right),
+            )
+            linkedMapOf<String, Any?>(
+                "widthPixels" to (width - safe.left - safe.right),
+                "heightPixels" to (height - safe.top - safe.bottom),
+                "originXPixels" to safe.left,
+                "originYPixels" to safe.top,
+                "drawUIOutsideSafeArea" to (display.safeAreaDrawOutside ?: true),
+            )
+        }
         return result
     }
 }

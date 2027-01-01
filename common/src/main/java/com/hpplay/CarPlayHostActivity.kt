@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.Process
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -82,6 +83,7 @@ import com.hpplay.airplay.AirPlaySession
 import com.hpplay.airplay.AirPlaySessionListener
 import com.hpplay.airplay.CarPlayMediaEngine
 import com.hpplay.airplay.SafeAreaRect
+import com.hpplay.airplay.UltraMainRetry
 import com.hpplay.host.R
 import com.hpplay.location.AndroidCarPlayLocationProvider
 import com.hpplay.media.AndroidMediaSink
@@ -104,6 +106,7 @@ import com.hpplay.orchestration.CarPlayTransport
 import com.hpplay.orchestration.TransportPreference
 import com.hpplay.orchestration.WirelessHotspotMode
 import com.hpplay.orchestration.isHotspot5GhzChannel
+import com.hpplay.rail.ThemeMode
 import com.hpplay.transport.Iap2IdentificationConfig
 import com.hpplay.transport.Iap2LocationProvider
 import com.hpplay.transport.UsbDeviceId
@@ -198,6 +201,13 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             hardwareVersion = "1.0",
             carPlayUsbInterfaceNumber = 3,
             locationInformationEnabled = locationReportingEnabled,
+            // CarPlay Ultra theme asset advertised over iAP2 identification (same switch as the
+            // Ultra instrument cluster display).
+            themeAssetIdentifier = if (clusterUltraEnabled || AirPlayPersistence.loadClusterUltraEnabled(this)) {
+                com.hpplay.airplay.AirPlayThemeConfig().assetIdentifier
+            } else {
+                null
+            },
         ),
         transportPreference = transportPreference,
         appleDeviceAttached = hasAppleUsbDevice(),
@@ -301,21 +311,17 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     private var mirrorClient: MirrorClient? = null
     private var videoPane: FrameLayout? = null   // 承载 CarPlay 画面(分屏时按比例)
     private var statusRailView: com.hpplay.rail.StatusRailView? = null
+    private var fullScreenClimate: com.hpplay.rail.StatusRailView? = null
+    private val climateReader by lazy {
+        com.hpplay.cluster.SgmwClimateReader(applicationContext) {
+            ultraThemeRuntime?.vehicleState?.refreshClimate()
+        }
+    }
 
-    /** null = 还没探测过菱粉桌面；false 时禁止启用状态条。 */
-    private var railPresenceKnown: Boolean? = null
     private var sentryReceiver: android.content.BroadcastReceiver? = null
+    private var clusterDebugReceiver: android.content.BroadcastReceiver? = null
     private var railLayoutPending = false
     private var railSlimApplied: Boolean? = null
-    private var railPresenceProbing = false
-
-    /**
-     * Debug builds may enable the rail without a desktop (the emulator has none). Release builds
-     * keep the hard gate: a rail with nothing to show is worse than no rail.
-     */
-    private val railOverrideAllowed: Boolean by lazy {
-        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    }
     private var mirrorPane: FrameLayout? = null  // 承载镜像 SurfaceView(分屏时按比例)
     private var mirrorSurfaceView: SurfaceView? = null
     private var mirrorSurface: Surface? = null
@@ -375,6 +381,19 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     private var safeAreaSummaryPill: TextView? = null
     private var sink: AndroidMediaSink? = null
     private var controller: CarPlayController? = null
+    private var clusterCastMode = com.hpplay.cluster.ClusterCastMode.OFF
+    private var dialog: android.app.AlertDialog? = null
+    /** Cluster panel advertised at all (either classic map projection or Ultra theme). */
+    private val clusterUltraEnabled: Boolean
+        get() = clusterCastMode.clusterEnabled
+    /** CarPlay Ultra theme protocol offered (uiSync + vehicleState + cluster knob + self-drawn scenes). */
+    private val clusterUltraThemeEnabled: Boolean
+        get() = clusterCastMode.themeProtocol
+    private var clusterHudCapture: com.hpplay.cluster.ClusterHudCapture? = null
+    private var lastClusterDiagnostics: Map<String, Any?> = emptyMap()
+    @Volatile private var ultraThemeRuntime: com.hpplay.ultra.UltraThemeRuntime? = null
+    private var hubPageKeyClient: com.hpplay.cluster.WulingHubPageKeyClient? = null
+    private var ultraThemeGauges = true
     private var currentSurface: Surface? = null
     private var currentSurfaceTexture: SurfaceTexture? = null
     private var activeDisplaySize: DisplaySize? = null
@@ -470,25 +489,41 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     private var settingsOnlyMode = false
     private var latestStage = ""
     private var darkMode = false
-    private var themeMode = com.hpplay.rail.ThemeMode.FOLLOW
+    private var themeMode = ThemeMode.FOLLOW
     private var bandStyle = com.hpplay.rail.BandStyle.AUTO
-    /** Interface theme preference (design "05 · hybrid adaptive"). */
-    private var uiTheme = UiTheme.AUTO
     /** Interface language preference (system / Chinese / English). */
     private var uiLanguage = UiLanguage.SYSTEM
-    /** Resolved palette for the current [uiTheme] and system day/night state. */
     private var palette: SettingsPalette = SettingsPalette.of(false)
+    private var settingsMenuConfig: Configuration? = null
     private var settingsCategoryIndex = 0
-    private var activeAirPlaySession: AirPlaySession? = null
+    @Volatile private var activeAirPlaySession: AirPlaySession? = null
+    private val vehicleUiRequest = VehicleUiRequest()
+    private var ultraMainTransitionRequested = false
+    private var ultraPinLayout = false
+    private var ordinaryUltraMainRequested = true
+    private var lastUltraCheckLogMs = -1L
+    private val ultraHistory by lazy { UltraStartupLog(noBackupFilesDir).also { it.persist = logRetentionEnabled } }
+    private var ultraRun = 0L
     private val activeScreenStreamTypes = mutableSetOf<Int>()
     private var handshakeResetInProgress = false
     private var startAfterHandshakeReset = false
     private var restartGeneration = 0
-    private var reconnectScheduled = false
+    private var pendingReconnect: Runnable? = null
+    private var restartInProgress = false
+    @Volatile private var hostResumed = false
+    private class PendingRestart(val reason: String, val retry: UltraMainRetry?)
+    private var deferredRestart: PendingRestart? = null
     private var consecutiveReconnectFailures = 0
     private var videoStallWatchdogPosted = false
     /** Video stall already handled for this [restartGeneration]; avoids duplicate restarts. */
     private var videoStallHandledGeneration = -1
+    private var ultraClusterWatchdog = com.hpplay.cluster.UltraClusterWatchdog()
+    private var ultraClusterWatchdogPosted = false
+    private val ultraFallbackReason: String? get() = ultraClusterWatchdog.fallbackReason
+    private var ultraAdaptiveRequested = false
+    private val adaptiveUltraMain: Boolean
+        get() = clusterUltraThemeEnabled && (ordinaryUltraMainRequested || ultraAdaptiveRequested) && ultraFallbackReason == null
+    private var ultraMainVideoSize: AirPlayWindowSize? = null
     private var sessionLog: SessionLogFile? = null
     private var logRetentionEnabled = false
     private var logUploadInFlight = false
@@ -575,6 +610,158 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         mainHandler.removeCallbacks(videoStallWatchdog)
     }
 
+    /**
+     * Ultra-specific startup watchdog. The normal video watchdog handles a dead radio link; this
+     * one handles a live phone that accepted the session but never delivered a usable Ultra
+     * instrument stream. A session that has ever been healthy is left alone, so static screens do
+     * not cause reconnects.
+     */
+    private val ultraClusterStartupWatchdog = object : Runnable {
+        override fun run() {
+            ultraClusterWatchdogPosted = false
+            if (shuttingDown.get() || menuOpen || !adaptiveUltraMain) return
+            val session = activeAirPlaySession ?: return
+            val fallback = session.ordinaryMain || AirPlayPersistence.loadUltraAutoFallback(this@CarPlayHostActivity)
+            if (!fallback && !session.mainTransitionEnabled) return
+            val now = SystemClock.elapsedRealtime()
+            val window = activeDisplaySize
+            val visible = videoPane?.windowVisibility == View.VISIBLE && currentSurface?.isValid == true
+            if (!hostResumed || !visible || window == null || pendingDisplaySize != null || handshakeResetInProgress) {
+                logStartup(now, "paused visible=$visible window=$window pending=$pendingDisplaySize reset=$handshakeResetInProgress")
+                ultraClusterWatchdog.suspendStartup()
+                scheduleUltraClusterWatchdog()
+                return
+            }
+            val area = session.mainViewArea
+            val decoded = sink?.outputSize(SCREEN_TYPE_MAIN)
+            val fixed = AirPlayWindowAdaptation.fixedMainForWindow(
+                windowSize(window),
+                AirPlayWindowSize(com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_WIDTH,
+                    com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_HEIGHT), area, decoded,
+            )
+            val sync = ultraThemeRuntime?.uiSync
+            // 普通主屏没有主题插件，不能等待它发 uiSync RESET。仍需独立校验 110 画面。
+            val ready = session.ultraThemeDriven && sync?.isReady == true &&
+                (!session.ordinaryMain || session.ultraFeaturesReady)
+            val clusterSize = sink?.outputSize(SCREEN_TYPE_ALT)
+            val clusterGeometry = !session.ordinaryMain || session.fullClusterOutput(clusterSize)
+            val cluster = clusterHudCapture?.hasRecentDecodedFrame(ULTRA_FRAME_RECENT_MS) == true &&
+                sink?.hasRecentOutput(SCREEN_TYPE_ALT, ULTRA_FRAME_RECENT_MS) == true
+            val main = hasMainPicture() && sink?.hasRecentOutput(SCREEN_TYPE_MAIN, ULTRA_FRAME_RECENT_MS) == true
+            val waiting = (session.ordinaryMain || session.mainTransitionEnabled) &&
+                (!session.hasFullMainWindow(area) || decoded != area?.content)
+            val control = session.inboundIdleMillis()
+            val udp = session.keepAliveIdleMillis()
+            if (waiting && fixed && area != null && ready && cluster && main &&
+                session.mainTransitionSupported && !session.mainTransitionAttempted && !gestureSequenceActive
+            ) {
+                airPlayCommandExecutor.execute {
+                    if (activeAirPlaySession === session && !shuttingDown.get()) session.requestMainWindow(area)
+                }
+            }
+            val mainSeen = if (session.ordinaryMain) session.hasMainScreenInput && hasMainPicture() else null
+            val clusterSeen = if (session.ordinaryMain) {
+                session.hasClusterScreenInput && clusterHudCapture?.let {
+                    sink?.hasOutputOn(SCREEN_TYPE_ALT, it.decoderSurface())
+                } == true
+            } else null
+            val content = if (mainSeen == true && !waiting) sampleUltraMain() else null
+            val reason = ultraClusterWatchdog.evaluate(
+                nowMs = now, sessionKey = session, enabled = true, ultraMode = true, sessionActive = true,
+                uiSyncReady = ready, fixedCenterInLargerFrame = fixed, recentDecodedFrame = cluster,
+                recentMainFrame = main, inboundIdleMs = control, keepAliveIdleMs = udp, awaitingWindow = waiting,
+                transitionAttempted = session.mainTransitionAttempted,
+                clusterGeometryConfirmed = clusterGeometry, requireLivePair = session.ordinaryMain,
+                mainFrameSeen = mainSeen, clusterFrameSeen = clusterSeen, mainContent = content,
+                requireMainContent = session.ordinaryMain,
+            )
+            if (session.ordinaryMain && ultraClusterWatchdog.claimMainRefresh(now)) {
+                val watch = ultraClusterWatchdog
+                val attempt = watch.refreshCount + 1
+                val history = ultraHistory
+                val run = ultraRun
+                airPlayCommandExecutor.execute {
+                    val current = activeAirPlaySession === session && hostResumed && !shuttingDown.get()
+                    try {
+                        if (current) {
+                            val sent = session.refreshOrdinaryMain()
+                            Log.i(TAG, "Ultra blank 110 refresh=$attempt sent=$sent")
+                            history.record(run, UltraStartupLog.Event.REFRESH, main = area, cluster = session.clusterViewArea,
+                                attempt = attempt, sent = sent)
+                        }
+                    } finally {
+                        val finished = SystemClock.elapsedRealtime()
+                        mainHandler.post { watch.finishMainRefresh(session, finished, attempted = current) }
+                    }
+                }
+                scheduleUltraClusterWatchdog()
+                return
+            }
+            val trial = if (session.ordinaryMain) {
+                "ordinary=true mainContent=$content bothProtocols=${session.ultraFeaturesReady} ${session.inputDiagnostics()} " +
+                    "clusterArea=${session.clusterViewArea} clusterDecoded=$clusterSize ${clusterHudCapture?.stats()} "
+            } else ""
+            logStartup(now, "${trial}fallback=$fallback ready=$ready main=$main cluster=$cluster seen=$mainSeen/$clusterSeen fixed=$fixed " +
+                "waiting=$waiting attempted=${session.mainTransitionAttempted} controlMs=$control udpMs=$udp " +
+                "area=$area decoded=$decoded qualified=${ultraClusterWatchdog.qualified} reason=$reason",
+                reason != null || ultraClusterWatchdog.qualified)
+            if (reason != null || ultraClusterWatchdog.qualified) {
+                val retry = if (reason != null && fallback) CarPlayBackgroundSession.retryBudget.claim(
+                    session.controllerId, createAirPlayConfig(window, adaptive = false).main, reason,
+                ) else null
+                val event = when {
+                    reason == null -> UltraStartupLog.Event.QUALIFIED
+                    retry != null -> UltraStartupLog.Event.FALLBACK
+                    else -> UltraStartupLog.Event.FAILED
+                }
+                ultraHistory.record(ultraRun, event, main = area, cluster = session.clusterViewArea,
+                    attempt = ultraClusterWatchdog.refreshCount, content = content, ready = ready, reason = reason)
+                if (retry != null) {
+                    consecutiveReconnectFailures = 0
+                    restartCarPlay("$reason; retrying signed Ultra main geometry", retry)
+                } else if (reason != null && fallback) {
+                    Log.i(TAG, "Ultra compatibility retry suppressed: unverified peer or cooldown")
+                }
+                return
+            }
+            scheduleUltraClusterWatchdog()
+        }
+    }
+
+    /** 只在启动检查时读取视频本身，不采集摄像头悬浮层，不保存截图。 */
+    private fun sampleUltraMain(): Boolean? {
+        val view = videoView?.takeIf { it.isAvailable && it.isShown && it.alpha > 0f } ?: return null
+        val image = runCatching { view.getBitmap(32, 18) }.getOrNull() ?: return null
+        return try {
+            val pixels = IntArray(image.width * image.height)
+            image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
+            com.hpplay.cluster.UltraClusterWatchdog.hasContent(pixels)
+        } finally {
+            image.recycle()
+        }
+    }
+
+    private fun logStartup(now: Long, message: String, force: Boolean = false) {
+        if (!force && lastUltraCheckLogMs >= 0 && now - lastUltraCheckLogMs < 5_000L) return
+        lastUltraCheckLogMs = now
+        Log.i(TAG, "Ultra startup $message")
+    }
+
+    private fun scheduleUltraClusterWatchdog() {
+        if (ultraClusterWatchdogPosted || shuttingDown.get()) return
+        if (!adaptiveUltraMain) return
+        if (activeAirPlaySession?.ordinaryMain != true && !AirPlayPersistence.loadUltraAutoFallback(this) &&
+            activeAirPlaySession?.mainTransitionEnabled != true) return
+        ultraClusterWatchdogPosted = true
+        mainHandler.postDelayed(ultraClusterStartupWatchdog, ULTRA_WATCHDOG_POLL_MS)
+    }
+
+    private fun cancelUltraClusterWatchdog() {
+        if (!ultraClusterWatchdogPosted) return
+        ultraClusterWatchdogPosted = false
+        mainHandler.removeCallbacks(ultraClusterStartupWatchdog)
+    }
+
     private val applyDisplaySize = Runnable {
         val size = pendingDisplaySize ?: return@Runnable
         pendingDisplaySize = null
@@ -598,11 +785,15 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 }
             }
             appendLog(if (existing === surface) "Texture surface reused" else "Texture surface created")
+            logDisplayGeometry("textureAvailable")
             attachSurface(surface)
+            updateDebugOverlays()
             scheduleDisplaySize(width, height)
         }
 
         override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
+            logDisplayGeometry("textureSizeChanged")
+            applyUltraVideoFit()
             scheduleDisplaySize(width, height)
         }
 
@@ -619,7 +810,14 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             return true
         }
 
-        override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+        override fun onSurfaceTextureUpdated(texture: SurfaceTexture) {
+            if (!clusterUltraThemeEnabled || texture !== currentSurfaceTexture) return
+            val size = sink?.outputSize(SCREEN_TYPE_MAIN) ?: return
+            if (size == ultraMainVideoSize) return
+            ultraMainVideoSize = size
+            applyUltraVideoFit()
+            Log.i(TAG, "Ultra main decoder=${size.width}x${size.height} pane=${videoPane?.width}x${videoPane?.height}")
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -635,17 +833,15 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         // head unit decides which stream they drive, which is why they kept controlling media
         // even after CarPlay audio had been re-routed to the voice channel.
         volumeControlStream = AudioManager.STREAM_MUSIC
-        uiTheme = AirPlayPersistence.loadUiTheme(this)
         uiLanguage = AirPlayPersistence.loadUiLanguage(this)
-        palette = SettingsPalette.of(resolveDarkMode(uiTheme, resources.configuration.uiMode))
-        darkMode = palette.dark
+        // Keep the previous interface preference as a startup fallback for an undefined uiMode.
+        darkMode = AirPlayPersistence.loadUiTheme(this) == UiTheme.DARK
+        palette = SettingsPalette.of(darkMode)
         advancedAudioChannelMappingSupported =
             resources.getBoolean(R.bool.config_advanced_audio_channel_mapping)
         airPlayIdentity = AirPlayPersistence.loadIdentity(this)
         loadPersistedSettings()
-        // Honour the persisted theme immediately; a forced DAY/NIGHT would otherwise only apply
-        // the next time the user toggles it.
-        applyThemeMode(pushToHeadUnit = false)
+        applyThemeMode()
         logRetentionEnabled = AirPlayPersistence.loadLogRetentionEnabled(this)
         airPlayMirrorEnabled = AirPlayPersistence.loadAirPlayMirrorEnabled(this)
         airPlayMirrorMode = AirPlayPersistence.loadAirPlayMirrorMode(this)
@@ -662,8 +858,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         requestedSettingsProtocol = intent?.getStringExtra(EXTRA_SETTINGS_PROTOCOL)
             ?.let { runCatching { Protocol.valueOf(it) }.getOrNull() }
         registerSentryReceiver()
-        // Debug builds enumerate what this unit's desktop/sentry apps actually expose.
-        if (railOverrideAllowed) com.hpplay.rail.InterfaceProbe.run(this)
+        registerClusterDebugReceiver()
         applyStatusRail()
         if (airPlayMirrorEnabled) applyAirPlayMirror()
         applyFullscreenMode()
@@ -686,6 +881,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             "Host started; MFI target=${mfiTargetLabel(mfiTarget)}; " +
                 "transport=${resolvedTransportLabel()}",
         )
+        if (clusterUltraEnabled && !settingsOnlyMode) ensureClusterHudCapture()
         // Raise the head unit's own wireless ADB (loopback adbd) as early as possible: the 5 GHz
         // hotspot flow needs a root shell, and on a car where nothing else has opened the channel
         // this is what provides it. Best-effort and off the main thread.
@@ -755,6 +951,12 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         callSpeakerphone = AirPlayPersistence.loadCallSpeakerphone(this)
         microphoneSourceAuto = AirPlayPersistence.loadMicrophoneSourceAuto(this)
         videoInCar = AirPlayPersistence.loadVideoInCar(this)
+        clusterCastMode = AirPlayPersistence.loadClusterCastMode(this)
+        ultraPinLayout = AirPlayPersistence.loadUltraPinLayout(this)
+        ultraThemeGauges = AirPlayPersistence.loadUltraThemeGauges(this)
+        ordinaryUltraMainRequested = AirPlayPersistence.loadOrdinaryUltraMain(this)
+        ultraAdaptiveRequested = AirPlayPersistence.loadUltraAdaptiveMain(this)
+        ultraMainTransitionRequested = AirPlayPersistence.loadUltraMainTransition(this)
         hideTopBar = AirPlayPersistence.loadHideTopBar(this)
         hideBottomBar = AirPlayPersistence.loadHideBottomBar(this)
         safeAreaDrawOutside = AirPlayPersistence.loadSafeAreaDrawOutside(this)
@@ -861,14 +1063,9 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
 
     override fun onResume() {
         super.onResume()
+        hostResumed = true
         applyKernelNcmMode()
-        if (themeMode == com.hpplay.rail.ThemeMode.FOLLOW) {
-            refreshThemeFromHeadUnit()
-            window.decorView.removeCallbacks(themePoller)
-            window.decorView.postDelayed(themePoller, 10_000)
-        } else {
-            applyThemeMode(pushToHeadUnit = false)
-        }
+        applyThemeMode()
         window.decorView.post { reconcileRailSlim() }
         // 插着 iPhone 数据线时优先走有线：AUTO 模式之前只看启动那一刻，
         // 插线发生在 App 启动之后就会一直走无线，用户看到的就是“选了自动也连不上有线”。
@@ -880,7 +1077,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             restartCarPlay(getString(R.string.stage_switching_to_usb))
         }
         statusRailView?.start()
-        refreshRailPresence()
+        if (!settingsOnlyMode) climateReader.start()
         HostVisibility.set(true)
         // 有线 CarPlay 的 VPN 授权：这台车机的 VpnDialogs 会在 20ms 内自行结束，
         // ActivityResult 有时收不到（甚至被当成取消）。回到前台时再查一次授权，
@@ -904,7 +1101,13 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         }
         refreshTransportResolution()
         wirelessPermissionsReady = !wirelessEnabled || hasRequiredWirelessPermissions()
-        maybeStartCarPlay()
+        val deferred = deferredRestart
+        if (deferred != null) {
+            deferredRestart = null
+            restartCarPlay(deferred.reason, deferred.retry)
+        } else {
+            maybeStartCarPlay()
+        }
         applyFullscreenMode()
         // A resumed host means the wake already reached us; no need for the keeper to nudge again.
         startupKeeperRequested = false
@@ -916,9 +1119,12 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     override fun onPause() {
+        hostResumed = false
         // The host is leaving the foreground (another app, or the unit going to sleep). Clear the
         // flag so StartupKeeperService knows it may need to bring CarPlay back on the next wake.
         statusRailView?.stop()
+        fullScreenClimate?.stop()
+        climateReader.stop()
         HostVisibility.set(false)
         super.onPause()
     }
@@ -931,25 +1137,14 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        val nextDarkMode = resolveDarkMode(uiTheme, newConfig.uiMode)
-        val themeChanged = nextDarkMode != darkMode
-        if (themeChanged) {
-            darkMode = nextDarkMode
-            palette = SettingsPalette.of(darkMode)
-        }
-        // Rebuild while the settings overlay is open so the responsive layout (nav width,
-        // stacked vs. inline action bar, spacing) is recomputed for the new orientation.
-        if (menuOpen) rebuildSettingsMenuForTheme()
-        if (themeChanged) {
-            syncAirPlayDarkMode()
-            // The rail paints with palette tokens, so it has to be rebuilt for the new mode.
-            if (statusRailView != null) applyStatusRail()
-        }
+        applyThemeMode(newConfig)
         applyFullscreenMode()
         stageStatusView?.maxWidth = (resources.displayMetrics.widthPixels * 0.78f).toInt()
         scrollLogsToBottom()
+        logDisplayGeometry("configChanged")
         videoView?.post {
             val view = videoView ?: return@post
+            applyUltraVideoFit()
             scheduleDisplaySize(view.width, view.height)
         }
     }
@@ -973,6 +1168,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 "adaptation ${if (multiWindowAdaptive) "enabled" else "disabled"}",
         )
         syncPictureInPictureParams()
+        logDisplayGeometry("windowMode")
         refreshDisplaySizeAfterLayout()
         updateResolutionMenu()
     }
@@ -1018,9 +1214,24 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     override fun onDestroy() {
+        fullScreenClimate?.dispose()
+        statusRailView?.dispose()
+        climateReader.close()
         CarPlayVideo.detach()
         videoOverlay?.release()
         videoOverlay = null
+        ++restartGeneration
+        cancelVideoStallWatchdog()
+        cancelUltraClusterWatchdog()
+        cancelPendingReconnect()
+        val retained = CarPlayBackgroundSession.snapshot()
+        if (retained != null && retained.controller === controller && !retained.controller.isClosed()) {
+            // The media engine still owns these live uiSync and vehicle-state channels.
+            ultraThemeRuntime?.refreshScene = null
+            ultraThemeRuntime = null
+            ultraClusterWatchdog.suspendStartup()
+        }
+        releaseClusterHudCapture()
         stopMicrophoneGainTest()
         mainHandler.removeCallbacks(applyDisplaySize)
         mainHandler.removeCallbacks(expireOldLogLines)
@@ -1035,6 +1246,8 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         currentSurfaceTexture = null
         runCatching { sentryReceiver?.let { unregisterReceiver(it) } }
         sentryReceiver = null
+        runCatching { clusterDebugReceiver?.let { unregisterReceiver(it) } }
+        clusterDebugReceiver = null
         runCatching { stopAirPlayMirror() }
         closeSessionLog("Activity destroyed")
         super.onDestroy()
@@ -1077,12 +1290,13 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             background = DefaultBackgroundDrawable(this@CarPlayHostActivity, palette.dark)
         }
         val video = TextureView(this).apply {
-            isOpaque = false
+            isOpaque = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
             surfaceTextureListener = textureListener
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyUltraVideoFit() }
         }
         val gestureLayer = View(this).apply {
             isClickable = true
@@ -1178,6 +1392,10 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
+            addOnLayoutChangeListener { pane, _, _, _, _, _, _, _, _ ->
+                applyUltraVideoFit()
+                if (clusterUltraThemeEnabled && currentSurface != null) scheduleDisplaySize(pane.width, pane.height)
+            }
         }
         videoPane.addView(
             video,
@@ -1364,6 +1582,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
      * bespoke layout and the whole panel restyles from [palette] alone.
      */
     private fun buildSettingsMenu(): View {
+        settingsMenuConfig = Configuration(resources.configuration)
         val overlay = FrameLayout(this).apply {
             background = palette.pageBackground()
             isClickable = true
@@ -1404,10 +1623,10 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 Protocol.CARPLAY,
             ),
             CategoryEntry(
-                getString(R.string.settings_category_lingfans),
-                getString(R.string.settings_category_lingfans_sub),
-                buildLingFansCategory(),
-                R.drawable.ic_nav_lingfans,
+                getString(R.string.settings_category_vehicle),
+                getString(R.string.settings_category_vehicle_sub),
+                buildVehicleCategory(),
+                R.drawable.ic_dock_shield,
                 null,
             ),
             CategoryEntry(
@@ -1649,10 +1868,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
         )
-        navColumn.addView(buildThemeSwitcher(navRail) { theme ->
-            applyUiTheme(theme)
-            appendLog("Interface theme: " + theme.name + "; applies immediately")
-        })
+        navColumn.addView(buildThemeSwitcher(navRail))
         navColumn.addView(buildLanguageSwitcher(navRail) { language ->
             applyUiLanguage(language)
         })
@@ -1971,11 +2187,11 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     /** Theme switcher pinned to the bottom of the navigation column. */
-    private fun buildThemeSwitcher(navRail: Boolean, onSelect: (UiTheme) -> Unit): View {
+    private fun buildThemeSwitcher(navRail: Boolean): View {
         val options = listOf(
-            UiTheme.AUTO to getString(R.string.ui_theme_auto),
-            UiTheme.LIGHT to getString(R.string.ui_theme_light),
-            UiTheme.DARK to getString(R.string.ui_theme_dark),
+            ThemeMode.FOLLOW to getString(R.string.ui_theme_auto),
+            ThemeMode.DAY to getString(R.string.ui_theme_light),
+            ThemeMode.NIGHT to getString(R.string.ui_theme_dark),
         )
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2013,48 +2229,33 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             }
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
-        val chips = mutableListOf<TextView>()
-        fun refresh() {
-            options.forEachIndexed { index, (theme, label) ->
-                val chip = chips[index]
-                val selected = theme == uiTheme
-                chip.text = label
-                chip.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                chip.setTextColor(if (selected) palette.accent else palette.secondary)
-                chip.background = if (selected) {
-                    GradientDrawable().apply {
+        options.forEach { (theme, label) ->
+            val selected = theme == themeMode
+            val chip = TextView(this).apply {
+                text = label
+                textSize = if (navRail) 11f else 12.5f
+                typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(if (selected) palette.accent else palette.secondary)
+                if (selected) {
+                    background = GradientDrawable().apply {
                         shape = GradientDrawable.RECTANGLE
                         cornerRadius = dp(8).toFloat()
                         setColor(palette.surfaceElevated)
                         setStroke(dp(1), palette.cardBorder)
                     }
-                } else {
-                    null
                 }
-            }
-        }
-        options.forEach { (theme, label) ->
-            val chip = TextView(this).apply {
-                text = label
-                textSize = if (navRail) 11f else 12.5f
                 gravity = Gravity.CENTER
                 maxLines = 1
                 includeFontPadding = false
                 isClickable = true
                 isFocusable = true
-                setOnClickListener {
-                    if (theme == uiTheme) return@setOnClickListener
-                    onSelect(theme)
-                    refresh()
-                }
+                setOnClickListener { selectThemeMode(theme) }
             }
-            chips += chip
             track.addView(
                 chip,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34)),
             )
         }
-        refresh()
         container.addView(
             track,
             LinearLayout.LayoutParams(
@@ -3581,6 +3782,88 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 markSettingsDirty()
             },
         )))
+        val castModes = com.hpplay.cluster.ClusterCastMode.entries
+        body.addView(rows.section(getString(R.string.settings_wuling_cluster), listOf(
+            rows.segment(
+                labelText = getString(R.string.settings_wuling_cluster),
+                description = getString(R.string.settings_wuling_cluster_description),
+                options = castModes.map { mode ->
+                    SettingsRows.Option(
+                        getString(
+                            when (mode) {
+                                com.hpplay.cluster.ClusterCastMode.OFF -> R.string.settings_cluster_cast_off
+                                com.hpplay.cluster.ClusterCastMode.MAPCAST -> R.string.settings_cluster_cast_mapcast
+                                com.hpplay.cluster.ClusterCastMode.ULTRA -> R.string.settings_cluster_cast_ultra
+                            },
+                        ),
+                        clusterCastMode == mode,
+                    )
+                },
+                columns = 3,
+            ) { index ->
+                val picked = castModes.getOrElse(index) { com.hpplay.cluster.ClusterCastMode.OFF }
+                clusterCastMode = picked
+                appendLog(
+                    "Wuling cluster mode: " + picked.storageValue +
+                        "; applies when settings close",
+                )
+                markSettingsDirty()
+            },
+            rows.switch(
+                labelText = getString(R.string.settings_ultra_gauges),
+                description = getString(R.string.settings_ultra_gauges_description),
+                checked = ultraThemeGauges,
+            ) { checked ->
+                ultraThemeGauges = checked
+                markSettingsDirty()
+            },
+            rows.switch(
+                labelText = getString(R.string.settings_ultra_pin_layout),
+                description = getString(R.string.settings_ultra_pin_layout_description),
+                checked = ultraPinLayout,
+            ) { checked ->
+                ultraPinLayout = checked
+                markSettingsDirty()
+            },
+            rows.switch(
+                labelText = getString(R.string.settings_ordinary_ultra_main),
+                description = getString(R.string.settings_ordinary_ultra_main_description),
+                checked = ordinaryUltraMainRequested,
+            ) { checked ->
+                ordinaryUltraMainRequested = checked
+                markSettingsDirty()
+            },
+            rows.switch(
+                labelText = getString(R.string.settings_ultra_adaptive_main),
+                description = getString(R.string.settings_ultra_adaptive_main_description),
+                checked = ultraAdaptiveRequested,
+            ) { checked ->
+                ultraAdaptiveRequested = checked
+                markSettingsDirty()
+            },
+            rows.switch(
+                labelText = getString(R.string.settings_ultra_main_transition),
+                description = getString(R.string.settings_ultra_main_transition_description),
+                checked = ultraMainTransitionRequested,
+            ) { checked ->
+                ultraMainTransitionRequested = checked
+                markSettingsDirty()
+            },
+            rows.switch(
+                labelText = getString(R.string.settings_ultra_auto_fallback),
+                description = getString(R.string.settings_ultra_auto_fallback_description),
+                checked = AirPlayPersistence.loadUltraAutoFallback(this),
+            ) { checked ->
+                AirPlayPersistence.saveUltraAutoFallback(this, checked)
+                appendLog("Ultra auto fallback: $checked")
+                markSettingsDirty()
+            },
+            rows.action(
+                labelText = getString(R.string.settings_ultra_dca),
+                description = getString(R.string.settings_ultra_dca_description),
+                actions = listOf(SettingsRows.Action(getString(R.string.settings_ultra_diagnostics)) { showUltraDiagnosticsDialog() }),
+            ),
+        )))
         body.addView(rows.section(
             getString(R.string.settings_physical_size_basis),
             buildPhysicalSizeRows(rows),
@@ -3635,41 +3918,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         return body
     }
 
-    /**
-     * Detects the LingFans desktop once per process so the rail switch can be honest about whether
-     * there is anything to show. The probe is cheap (cached for 60s) but must stay off the main
-     * thread because it crosses into another process.
-     */
-    private fun refreshRailPresence() {
-        if (railPresenceKnown != null || railPresenceProbing) return
-        railPresenceProbing = true
-        val appContext = applicationContext
-        Thread {
-            // A failing probe must still produce a verdict, otherwise the row would sit on
-            // "detecting…" forever.
-            val state = runCatching { com.hpplay.lingfans.LingFansPresence.probe(appContext) }
-                .getOrElse { com.hpplay.lingfans.LingFansPresence.State.NotDetected }
-            runOnUiThread {
-                railPresenceProbing = false
-                val available = state.available
-                if (railPresenceKnown == available) return@runOnUiThread
-                railPresenceKnown = available
-                appendLog("LingFans presence: $state")
-                // The settings row was built with the old value; rebuild it so the description and
-                // the enable gate match the probe result instead of staying on "detecting".
-                if (menuOpen) rebuildSettingsMenuForTheme()
-            }
-        }.start()
-    }
-
-    /**
-     * The status-rail section.
-     *
-     * Enabling is refused while the desktop is known to be absent: the rail can only show what the
-     * co-creation interface exposes, so a rail without it would just reserve pixels for dashes.
-     */
-    /** The 「菱粉 & 哨兵」 category: band geometry, projection strategy and the component list. */
-    private fun buildLingFansCategory(): View {
+    private fun buildVehicleCategory(): View {
         val rows = SettingsRows(this, palette)
         val body = settingsBody()
 
@@ -3687,14 +3936,6 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             rows.section(
                 getString(R.string.settings_section_band_panel),
                 listOf(
-                    rows.switch(
-                        labelText = getString(R.string.settings_band_show_seat),
-                        description = getString(R.string.settings_band_show_seat_desc),
-                        checked = com.hpplay.rail.StatusRailSettings.showSeatSection(this),
-                    ) { on ->
-                        com.hpplay.rail.StatusRailSettings.saveShowSeatSection(this, on)
-                        markSettingsDirty()
-                    },
                     rows.switch(
                         labelText = getString(R.string.settings_band_show_scene),
                         description = getString(R.string.settings_band_show_scene_desc),
@@ -3762,11 +4003,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     private fun buildThemeRows(rows: SettingsRows): List<View> {
-        val modes = listOf(
-            com.hpplay.rail.ThemeMode.FOLLOW,
-            com.hpplay.rail.ThemeMode.DAY,
-            com.hpplay.rail.ThemeMode.NIGHT,
-        )
+        val modes = listOf(ThemeMode.FOLLOW, ThemeMode.DAY, ThemeMode.NIGHT)
         val styles = listOf(
             com.hpplay.rail.BandStyle.AUTO,
             com.hpplay.rail.BandStyle.DARK,
@@ -3785,10 +4022,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 ),
                 columns = 3,
             ) { index ->
-                themeMode = modes[index.coerceIn(modes.indices)]
-                com.hpplay.rail.StatusRailSettings.saveThemeMode(this, themeMode)
-                applyThemeMode(pushToHeadUnit = true)
-                markSettingsDirty()
+                selectThemeMode(modes[index.coerceIn(modes.indices)])
             },
             rows.segment(
                 labelText = getString(R.string.settings_band_style),
@@ -3810,56 +4044,48 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         )
     }
 
-    /** FOLLOW mirrors the head unit; forcing a mode also pushes it so the desktop agrees. */
-    private fun applyThemeMode(pushToHeadUnit: Boolean) {
-        when (themeMode) {
-            com.hpplay.rail.ThemeMode.DAY -> setDarkMode(false, pushToHeadUnit)
-            com.hpplay.rail.ThemeMode.NIGHT -> setDarkMode(true, pushToHeadUnit)
-            com.hpplay.rail.ThemeMode.FOLLOW -> refreshThemeFromHeadUnit()
-        }
+    /** Both theme selectors control Hplay, never the system theme. */
+    private fun selectThemeMode(mode: ThemeMode) {
+        if (mode == themeMode) return
+        themeMode = mode
+        com.hpplay.rail.StatusRailSettings.saveThemeMode(this, mode)
+        settingsMenuConfig = null // Refresh both selectors even if the effective colour stays the same.
+        applyThemeMode()
+        markSettingsDirty()
     }
 
-    private fun setDarkMode(dark: Boolean, push: Boolean) {
-        // The rail reads `palette`, not `darkMode`, so both must move together or the band keeps the
-        // old surface colour while the settings menu switches.
-        if (darkMode != dark || palette.dark != dark) {
+    private fun applyThemeMode(config: Configuration = resources.configuration) {
+        val dark = when (themeMode) {
+            ThemeMode.DAY -> false
+            ThemeMode.NIGHT -> true
+            ThemeMode.FOLLOW -> when (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) {
+                Configuration.UI_MODE_NIGHT_YES -> true
+                Configuration.UI_MODE_NIGHT_NO -> false
+                else -> darkMode // Some head units omit the night bits during wake-up.
+            }
+        }
+        if (dark != darkMode) {
             darkMode = dark
             palette = SettingsPalette.of(dark)
+            settingsMenuConfig = null
+            syncAirPlayDarkMode()
+            if (statusRailView != null) {
+                applyStatusRail()
+            } else {
+                // In full-screen mode only the cached climate panel needs the new palette.
+                fullScreenClimate?.dispose()
+                fullScreenClimate = null
+            }
+        }
+        // Keep the responsive menu current, but defer hidden menu work until it opens.
+        if (!menuOpen) return
+        val previous = settingsMenuConfig
+        if (previous == null || previous.screenWidthDp != config.screenWidthDp ||
+            previous.screenHeightDp != config.screenHeightDp || previous.densityDpi != config.densityDpi ||
+            previous.orientation != config.orientation || previous.fontScale != config.fontScale
+        ) {
             rebuildSettingsMenuForTheme()
         }
-        applyStatusRail()
-        if (!push) return
-        Thread {
-            com.hpplay.lingfans.LingFansClient.execute(
-                this,
-                "display.nightMode.set",
-                "{\"mode\":\"${if (dark) "night" else "day"}\"}",
-            )
-        }.start()
-    }
-
-    /** Keeps FOLLOW honest: the provider can be late at launch and night mode changes at dusk. */
-    private val themePoller = object : Runnable {
-        override fun run() {
-            if (themeMode == com.hpplay.rail.ThemeMode.FOLLOW) refreshThemeFromHeadUnit()
-            window.decorView.postDelayed(this, 10_000)
-        }
-    }
-
-    private fun refreshThemeFromHeadUnit(attempt: Int = 0) {
-        Thread {
-            val item = com.hpplay.lingfans.LingFansClient
-                .read(applicationContext, listOf("display.nightMode"))["display.nightMode"]
-            if (item?.status != "ok") {
-                // The provider is often not ready right after a launch/resume; retry briefly.
-                if (attempt < 6) {
-                    window.decorView.postDelayed({ refreshThemeFromHeadUnit(attempt + 1) }, 2000)
-                }
-                return@Thread
-            }
-            val night = item.value == true || item.value?.toString() == "true"
-            runOnUiThread { if (darkMode != night) setDarkMode(night, push = false) }
-        }.start()
     }
 
     private fun buildBandStrategyRow(rows: SettingsRows): View {
@@ -3912,11 +4138,6 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
 
     private fun buildStatusRailRows(rows: SettingsRows): List<View> {
         val edge = com.hpplay.rail.StatusRailSettings.loadEdge(this)
-        val description = when (railPresenceKnown) {
-            true -> getString(R.string.settings_status_rail_detected)
-            false -> getString(R.string.settings_status_rail_missing)
-            null -> getString(R.string.settings_status_rail_checking)
-        }
         val edges = listOf(
             com.hpplay.rail.StatusRailEdge.OFF,
             com.hpplay.rail.StatusRailEdge.TOP,
@@ -3927,7 +4148,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         return listOf(
             rows.segment(
                 labelText = getString(R.string.settings_status_rail),
-                description = description,
+                description = getString(R.string.settings_status_rail_desc),
                 options = listOf(
                     SettingsRows.Option(getString(R.string.settings_status_rail_off), edge == edges[0]),
                     SettingsRows.Option(getString(R.string.settings_status_rail_top), edge == edges[1]),
@@ -3938,16 +4159,9 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 columns = 5,
             ) { index ->
                 val target = edges.getOrElse(index) { com.hpplay.rail.StatusRailEdge.OFF }
-                if (target != com.hpplay.rail.StatusRailEdge.OFF &&
-                    railPresenceKnown == false &&
-                    !railOverrideAllowed
-                ) {
-                    Toast.makeText(this, R.string.settings_status_rail_missing, Toast.LENGTH_LONG).show()
-                } else {
-                    com.hpplay.rail.StatusRailSettings.saveEdge(this, target)
-                    applyStatusRail()
-                    markSettingsDirty()
-                }
+                com.hpplay.rail.StatusRailSettings.saveEdge(this, target)
+                applyStatusRail()
+                markSettingsDirty()
             },
         )
     }
@@ -4704,6 +4918,21 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         AirPlayPersistence.saveAirPlayMirrorLeft(this, airPlayMirrorLeft)
         AirPlayPersistence.saveMicrophoneSourceAuto(this, microphoneSourceAuto)
         AirPlayPersistence.saveVideoInCar(this, videoInCar)
+        AirPlayPersistence.saveClusterCastMode(this, clusterCastMode)
+        AirPlayPersistence.saveUltraThemeGauges(this, ultraThemeGauges)
+        if (ultraPinLayout != AirPlayPersistence.loadUltraPinLayout(this)) {
+            ultraThemeRuntime?.uiSync?.pinCurrentLayout(ultraPinLayout)
+            AirPlayPersistence.saveUltraPinLayout(this, ultraPinLayout)
+        }
+        if (ordinaryUltraMainRequested != AirPlayPersistence.loadOrdinaryUltraMain(this) ||
+            ultraAdaptiveRequested != AirPlayPersistence.loadUltraAdaptiveMain(this) ||
+            ultraMainTransitionRequested != AirPlayPersistence.loadUltraMainTransition(this)
+        ) {
+            AirPlayPersistence.saveOrdinaryUltraMain(this, ordinaryUltraMainRequested)
+            AirPlayPersistence.saveUltraAdaptiveMain(this, ultraAdaptiveRequested)
+            AirPlayPersistence.saveUltraMainTransition(this, ultraMainTransitionRequested)
+        }
+        videoView?.post { applyUltraVideoFit() }
         AirPlayPersistence.saveHideTopBar(this, hideTopBar)
         AirPlayPersistence.saveHideBottomBar(this, hideBottomBar)
         AirPlayPersistence.saveSafeAreaDrawOutside(this, safeAreaDrawOutside)
@@ -5639,21 +5868,33 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             append(safeAreaSummary())
         }
     }
-    private fun createAirPlayConfig(size: DisplaySize): AirPlayConfig {
+    private fun createAirPlayConfig(size: DisplaySize, adaptive: Boolean = adaptiveUltraMain): AirPlayConfig {
         val physical = resolvePhysicalSize(size)
         // VideoInCar switch on = the car always reports P, so the iPhone may hand over video.
         com.hpplay.airplay.VideoInCar.allowed = videoInCar
-        val baseDisplay = AirPlayDisplayConfig(
-            widthPixels = size.width,
-            heightPixels = size.height,
-            widthPhysicalMm = physical.widthMm,
-            heightPhysicalMm = physical.heightMm,
-            fps = fps,
-        )
-        val scaledDisplay = CarPlayDisplayScale.apply(
-            baseDisplay,
-            displayScaleTenths,
-        )
+        // Request window-sized 110 independently of the signed cluster canvas. A phone may
+        // still impose its own fixed view area. Only compatibility mode fixes 110 at 1920x720.
+        val fixedMain = clusterUltraThemeEnabled && !adaptive
+        val themeWidthMm = Math.round(
+            com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_WIDTH * 25.4 / 157.0,
+        ).toInt()
+        val themeHeightMm = Math.round(
+            com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_HEIGHT * 25.4 / 157.0,
+        ).toInt()
+        val scaledDisplay = if (fixedMain) {
+            AirPlayDisplayConfig(
+                widthPixels = com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_WIDTH,
+                heightPixels = com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_HEIGHT,
+                widthPhysicalMm = themeWidthMm,
+                heightPhysicalMm = themeHeightMm,
+                fps = fps,
+            )
+        } else {
+            CarPlayDisplayScale.apply(
+                AirPlayDisplayConfig(size.width, size.height, physical.widthMm, physical.heightMm, fps),
+                displayScaleTenths,
+            )
+        }
         // Dock placement: a fixed edge (bottom / driver's side) declares one full-screen view area
         // per edge so the iPhone draws its dock on that edge (not the sides) and can switch live.
         val dock = CarPlayDock.load(this)
@@ -5662,15 +5903,15 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             viewAreas = dockAreas,
             initialViewArea = dockInitial,
             safeArea = AirPlaySafeArea.toInsets(
-                mapping = AirPlayPersistence.loadSafeAreaRect(this, size.width, size.height),
-                activityWidthPixels = size.width,
-                activityHeightPixels = size.height,
+                mapping = if (fixedMain) null else AirPlayPersistence.loadSafeAreaRect(this, size.width, size.height),
+                activityWidthPixels = if (fixedMain) scaledDisplay.widthPixels else size.width,
+                activityHeightPixels = if (fixedMain) scaledDisplay.heightPixels else size.height,
                 displayWidthPixels = scaledDisplay.widthPixels,
                 displayHeightPixels = scaledDisplay.heightPixels,
             ),
             safeAreaDrawOutside = safeAreaDrawOutside,
         )
-        return AirPlayConfig(
+        val config = AirPlayConfig(
             deviceName = "Hplay",
             deviceId = "02:00:00:00:00:02",
             btMac = "02:00:00:00:00:01",
@@ -5685,11 +5926,116 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             disableAudioOutput = bluetoothAudioOutput,
             microphone = microphoneAvailable,
             videoInCar = AirPlayPersistence.loadVideoInCar(this),
+            cluster = if (clusterUltraEnabled) {
+                // Map-cast: declare the panel's real resolution (1280x480 on F510S/F510C/XG10,
+                // read from WulingClusterHub /state screenWidth/screenHeight) so the legacy map
+                // projection fills the panel 1:1.
+                //
+                // Ultra theme: the phone lays the Cluster_Display theme layouts out on the
+                // package's 1920x720 reference canvas (density 157) even when the stream is
+                // encoded at the declared pixel size - field debug frame showed the DigiRing map
+                // zone at raw (660,120,600x480) inside a 1280x480 HEVC stream, i.e. the right and
+                // bottom third of the 1920x720 scene were cropped (MapsMedia full-screen map
+                // shifted right, Modular centre zone missing). Declare the reference canvas so
+                // the complete scene arrives; ClusterHudCapture scales 1920x720 -> 1280x480 for
+                // the panel and overlays the same theme scenes at the 2/3-scaled coordinates.
+                val ultraTheme = clusterUltraThemeEnabled
+                val clusterW = if (ultraTheme) {
+                    com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_WIDTH
+                } else {
+                    com.hpplay.cluster.ClusterHudSpec.clusterWidth
+                }
+                val clusterH = if (ultraTheme) {
+                    com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_HEIGHT
+                } else {
+                    com.hpplay.cluster.ClusterHudSpec.clusterHeight
+                }
+                val physicalWidthMm = if (ultraTheme) {
+                    // Theme package Cluster_Display density = 157 dpi.
+                    Math.round(clusterW * 25.4 / 157.0).toInt()
+                } else {
+                    com.hpplay.cluster.ClusterHudSpec.PHYSICAL_WIDTH_MM
+                }
+                AirPlayDisplayConfig(
+                    widthPixels = clusterW,
+                    heightPixels = clusterH,
+                    widthPhysicalMm = physicalWidthMm,
+                    heightPhysicalMm = Math.round(physicalWidthMm * clusterH.toDouble() / clusterW).toInt(),
+                    fps = com.hpplay.cluster.ClusterHudSpec.FPS,
+                )
+            } else {
+                null
+            },
+            // 仅 111 绑定主题插件。110 保留窗口尺寸、Dock 和触摸坐标。
+            requestOrdinaryMain = adaptive && ordinaryUltraMainRequested,
+            theme = when {
+                !clusterUltraEnabled -> null
+                adaptive -> com.hpplay.airplay.AirPlayThemeConfig(
+                    mainDisplayUuid = com.hpplay.airplay.AirPlayInfoPlist.MAIN_UUID,
+                )
+                else -> com.hpplay.airplay.AirPlayThemeConfig()
+            },
+            ultraThemeProtocol = clusterUltraThemeEnabled,
+            nightMode = darkMode,
             manufacturer = normalizedManufacturer(),
             model = normalizedModel(),
-            oemLabel = oemLabel,
+            oemLabel = if (oemLabel.isBlank() && climateReader.supported) "车控" else oemLabel,
             icons = listOf(loadAirPlayIcon()),
         )
+        return if (adaptive && ultraMainTransitionRequested) config.withMainWindowTransition() else config
+    }
+
+    private fun showUltraDiagnosticsDialog() {
+        val text = ultraDiagnosticsText()
+        val content = TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        dialog = android.app.AlertDialog.Builder(this)
+            .setTitle(getString(R.string.settings_ultra_diagnostics))
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton(R.string.dialog_close, null)
+            .setNeutralButton(R.string.diagnostics_refresh) { _, _ -> showUltraDiagnosticsDialog() }
+            .setNegativeButton(R.string.diagnostics_copy) { _, _ ->
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Hplay Ultra diagnostics", text))
+            }
+            .create()
+        dialog?.show()
+    }
+
+    private fun ultraDiagnosticsText(): String {
+        val size = DisplaySize(
+            videoView?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels,
+            videoView?.height?.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels,
+        )
+        val config = createAirPlayConfig(size)
+        val capture = clusterHudCapture?.diagnostics() ?: lastClusterDiagnostics
+        val ui = ultraThemeRuntime?.uiSync?.diagnostics().orEmpty()
+        val vehicle = ultraThemeRuntime?.vehicleState?.diagnostics().orEmpty()
+        val mainUuid = config.theme?.mainDisplayUuid ?: "main"
+        val clusterUuid = config.clusterVideoUuid
+        val autoFallback = AirPlayPersistence.loadUltraAutoFallback(this)
+        val inboundIdleMs = activeAirPlaySession?.inboundIdleMillis()
+        val keepAliveIdleMs = activeAirPlaySession?.keepAliveIdleMillis()
+        return buildString {
+            appendLine("mode=${clusterCastMode.storageValue} ultraTheme=$clusterUltraThemeEnabled")
+            appendLine("main=${config.main.widthPixels}x${config.main.heightPixels} uuid=$mainUuid")
+            appendLine("cluster=${config.cluster?.widthPixels ?: 0}x${config.cluster?.heightPixels ?: 0} uuid=$clusterUuid")
+            appendLine("capture=$capture")
+            appendLine("uiSync=$ui")
+            appendLine("vehicleState=$vehicle")
+            appendLine("themeGauges=$ultraThemeGauges dca=Apple pinned=$ultraPinLayout")
+            appendLine("ordinaryRequested=$ordinaryUltraMainRequested ordinary=${config.ordinaryMain} adaptive=$adaptiveUltraMain")
+            appendLine("decoder=$ultraMainVideoSize phone=${activeAirPlaySession?.mainViewArea ?: "unknown"}")
+            appendLine("autoFallback=${config.ordinaryMain || autoFallback} lastFallback=$ultraFallbackReason")
+            appendLine("session=${activeAirPlaySession != null} inboundIdleMs=$inboundIdleMs keepAliveIdleMs=$keepAliveIdleMs")
+            appendLine(ultraHistory.summary())
+        }
     }
 
     private fun loadAirPlayIcon(): AirPlayIcon {
@@ -5752,7 +6098,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     private fun currentActivitySize(): DisplaySize? {
-        val view = videoView
+        val view = if (clusterUltraThemeEnabled) videoPane else videoView
         if (view != null && view.width > 0 && view.height > 0) {
             return DisplaySize(view.width, view.height)
         }
@@ -6009,8 +6355,13 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             return
         }
 
-        statusRailView?.let { old -> (old.parent as? ViewGroup)?.removeView(old) }
+        statusRailView?.let { old ->
+            old.dispose()
+            (old.parent as? ViewGroup)?.removeView(old)
+        }
         statusRailView = null
+        fullScreenClimate?.dispose()
+        fullScreenClimate = null
 
         val edge = com.hpplay.rail.StatusRailSettings.loadEdge(this)
         val panel = usablePanelSize()
@@ -6049,14 +6400,13 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             topMargin = if (edge == com.hpplay.rail.StatusRailEdge.BOTTOM) area.bottom else 0
         }
         val railScale = (panel.width / 1920f).coerceIn(0.75f, 1.25f)
-        // Always derive the band palette from the resolved dark mode; `palette` may still hold the
-        // launch-time value when the theme follows the head unit.
         val rail = com.hpplay.rail.StatusRailView(
             this,
-            com.hpplay.SettingsPalette.of(darkMode),
+            palette,
             edge,
             railScale,
             railSlim(),
+            climateService = climateReader,
         )
         val index = settingsMenu?.let { menu ->
             root.indexOfChild(menu).takeIf { it >= 0 }
@@ -6131,14 +6481,12 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         model.trim().ifBlank { AirPlayPersistence.DEFAULT_MODEL }
 
     private fun createMediaSink(
-        videoWidth: Int,
-        videoHeight: Int,
+        config: AirPlayConfig,
         controllerGeneration: Int,
     ): AndroidMediaSink = AndroidMediaSink(
         context = applicationContext,
         surface = null,
-        videoWidth = videoWidth,
-        videoHeight = videoHeight,
+        videoSizes = com.hpplay.airplay.CarPlayVideoSizes(config),
         preferSoftwareHevcDecoder = hevcSoftwareDecoderEnabled,
         advancedAudioChannelMapping = advancedAudioChannelMapping,
         navigationChannelOverride = navigationChannelOverride,
@@ -6167,7 +6515,89 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             sink = sink,
             microphoneEnabled = microphoneAvailable,
             audioCaptureDirectory = audioCaptureDirectory(),
+            ultra = ultraThemeRuntimeOrCreate()?.also { it.uiSync.mainNightMode = darkMode },
         )
+
+    private fun attachUltraScene(runtime: com.hpplay.ultra.UltraThemeRuntime?) {
+        ultraThemeRuntime = runtime
+        if (runtime == null) return
+        runtime.vehicleState.attachClimateControl(if (climateReader.supported) climateReader::send else null)
+        runtime.vehicleState.attachClimateReader(climateReader::current)
+        runtime.refreshScene = {
+            mainHandler.post {
+                if (ultraThemeRuntime === runtime && !shuttingDown.get() && ultraThemeGauges) {
+                    clusterHudCapture?.refreshPage()
+                }
+            }
+        }
+    }
+
+    /** Shared CarPlay Ultra theme runtime (uiSync + vehicle state), created with the Ultra switch. */
+    private fun ultraThemeRuntimeOrCreate(): com.hpplay.ultra.UltraThemeRuntime? {
+        if (!clusterUltraThemeEnabled) return null
+        ultraThemeRuntime?.let { return it }
+        val minimalVehicle = File(filesDir, "ultra_vehicle_min.txt").isFile
+        val app = applicationContext
+        return com.hpplay.ultra.UltraThemeRuntime(
+            theme = loadUltraThemeConfig(),
+            pinLayout = ultraPinLayout,
+            rememberScene = { AirPlayPersistence.saveUltraScene(app, it) },
+            log = { message -> Log.i(TAG, "UltraTheme: $message") },
+            minimalVehicleCatalog = minimalVehicle,
+            vehicleControl = if (climateReader.supported) climateReader::send else null,
+        ).also { runtime ->
+            attachUltraScene(runtime)
+            appendLog("CarPlay Ultra theme protocol ready (uiSync + vehicleState)")
+        }
+    }
+
+    /**
+     * Runtime theme selector: filesDir/ultra_ui.txt may override the uiSync layout request while
+     * tuning against a live iPhone, e.g. `layout=8BC9ABB1:...`, `palette=green`,
+     * `comp=<zone>=<component>` (omit `comp=` lines for an empty activeComponents map).
+     */
+    private fun loadUltraThemeConfig(): com.hpplay.airplay.AirPlayThemeConfig {
+        // MapsMedia is only a first-run seed. Never reuse its zone on a different layout.
+        val saved = AirPlayPersistence.loadUltraScene(this)
+        val defaultLayout = saved?.layoutId ?: com.hpplay.ultra.UltraThemeCatalog.MAPS_MEDIA
+        val defaultComponents = com.hpplay.ultra.UltraThemeCatalog.mapZone(defaultLayout)
+            ?.let { mapOf(it.first to it.second) } ?: emptyMap()
+        val base = com.hpplay.airplay.AirPlayThemeConfig(
+            layoutId = defaultLayout,
+            paletteId = saved?.palette ?: com.hpplay.ultra.UltraThemeCatalog.Layout.MAPS_MEDIA.defaultPalette,
+            activeComponents = defaultComponents,
+        )
+        val file = File(filesDir, "ultra_ui.txt")
+        if (!file.isFile) return base
+        return runCatching {
+            var layout = base.layoutId
+            var palette: String? = null
+            val comps = LinkedHashMap<String, String>()
+            for (raw in file.readLines()) {
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) continue
+                val at = line.indexOf('=')
+                if (at <= 0) continue
+                val key = line.substring(0, at).trim()
+                val value = line.substring(at + 1).trim()
+                when (key) {
+                    "layout" -> layout = value
+                    "palette" -> palette = value
+                    "comp" -> {
+                        val eq = value.indexOf('=')
+                        if (eq > 0) comps[value.substring(0, eq).trim()] = value.substring(eq + 1).trim()
+                    }
+                }
+            }
+            Log.i(TAG, "ultraUi override layout=$layout palette=$palette comps=$comps")
+            com.hpplay.airplay.AirPlayThemeConfig(
+                layoutId = layout,
+                paletteId = palette ?: if (layout == base.layoutId) base.paletteId else
+                    com.hpplay.ultra.UltraThemeCatalog.layout(layout)?.defaultPalette ?: base.paletteId,
+                activeComponents = comps,
+            )
+        }.getOrElse { base }
+    }
 
     private fun createSessionListener(controllerGeneration: Int): AirPlaySessionListener =
         object : AirPlaySessionListener {
@@ -6176,20 +6606,76 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                     if (controllerGeneration != restartGeneration) {
                         return@runOnUiThread
                     }
+                    if (clusterUltraThemeEnabled) {
+                        val bound = ultraClusterWatchdog.bind(session, session.ultraFallbackReason)
+                        if (bound !== ultraClusterWatchdog) {
+                            // attachUi 会重放旧 RECORD；仅新的连接能取消前一连接的延迟重连。
+                            cancelPendingReconnect()
+                            deferredRestart = null
+                            ultraClusterWatchdog = bound
+                            ultraMainVideoSize = session.advertisedMainSize
+                            CarPlayBackgroundSession.bind(controller, bound, session.advertisedMainSize)
+                            applyUltraVideoFit()
+                            lastUltraCheckLogMs = -1L
+                            ultraHistory.record(ultraRun, UltraStartupLog.Event.ACTIVE, ordinary = session.ordinaryMain,
+                                requested = ultraMainVideoSize, ready = session.ultraFeaturesReady, reason = ultraFallbackReason)
+                        }
+                    }
                     activeAirPlaySession = session
                     consecutiveReconnectFailures = 0
+                    // Only an explicit map-cast selection may use the legacy HUD. When Ultra
+                    // negotiation fails, the media engine withholds 111 rather than faking it.
+                    if (clusterUltraThemeEnabled && !session.ultraThemeDriven) {
+                        appendLog("Ultra uiSync not negotiated; withholding cluster video")
+                    }
+                    val hudMode = if (clusterUltraThemeEnabled) {
+                        com.hpplay.cluster.ClusterProjectionMode.ULTRA
+                    } else {
+                        com.hpplay.cluster.ClusterProjectionMode.NAVCAST
+                    }
+                    clusterHudCapture?.setProjectionMode(hudMode)
+                    appendLog("Cluster HUD projection mode: $hudMode (ultraThemeDriven=${session.ultraThemeDriven})")
+                    scheduleDebugFrameDump()
+                    scheduleUltraClusterWatchdog()
+                    if (adaptiveUltraMain) logStartup(SystemClock.elapsedRealtime(),
+                        "scheduled=$ultraClusterWatchdogPosted ordinary=${session.ordinaryMain} " +
+                            "fallback=${session.ordinaryMain || AirPlayPersistence.loadUltraAutoFallback(this@CarPlayHostActivity)} " +
+                            "transition=${session.mainTransitionEnabled} supported=${session.mainTransitionSupported}", true)
                     syncAirPlayDarkMode()
                     if (menuOpen) return@runOnUiThread
                     appendLog("AirPlay session active")
                 }
             }
 
+            override fun onCommand(session: AirPlaySession, type: String, params: Map<String, Any?>) {
+                if (type !in setOf("requestUI", "modesChanged", "changeUIContext", "suggestUI")) return
+                val now = SystemClock.elapsedRealtime()
+                runOnUiThread {
+                    if (session !== activeAirPlaySession || controllerGeneration != restartGeneration ||
+                        !hostResumed || menuOpen || settingsOnlyMode || shuttingDown.get()) return@runOnUiThread
+                    val open = vehicleUiRequest.consume(session, now, type, params) && climateReader.supported &&
+                        hasWindowFocus() && hasMainPicture() && SystemClock.elapsedRealtime() - now in 0..1000L
+                    val states = (params["appStates"] as? List<*>)?.take(8)?.mapNotNull { item ->
+                        val state = item as? Map<*, *> ?: return@mapNotNull null
+                        val id = state["appStateID"] as? Number ?: return@mapNotNull null
+                        "${id.toInt()}:${(state["entity"] as? Number)?.toInt()}"
+                    }
+                    Log.i(TAG, "[vehicle-ui] type=$type hasUrl=${params.containsKey("url")} states=$states open=$open")
+                    if (open) startActivity(Intent(this@CarPlayHostActivity, VehicleControlActivity::class.java))
+                }
+            }
+
             override fun onSessionEnded(session: AirPlaySession) {
                 runOnUiThread {
-                    if (activeAirPlaySession === session) activeAirPlaySession = null
-                    if (menuOpen || controllerGeneration != restartGeneration) {
-                        return@runOnUiThread
+                    if (menuOpen || controllerGeneration != restartGeneration) return@runOnUiThread
+                    // A late close from the previous session must not erase the replacement's UI.
+                    if (activeAirPlaySession != null && activeAirPlaySession !== session) return@runOnUiThread
+                    if (clusterUltraThemeEnabled && activeAirPlaySession === session) {
+                        ultraHistory.record(ultraRun, UltraStartupLog.Event.ENDED, main = session.mainViewArea,
+                            cluster = session.clusterViewArea, attempt = ultraClusterWatchdog.refreshCount)
                     }
+                    activeAirPlaySession = null
+                    cancelUltraClusterWatchdog()
                     activeScreenStreamTypes.clear()
                     setConnectionStage(getString(R.string.stage_session_ended))
                     appendLog("AirPlay session ended; reconnecting from scratch")
@@ -6250,6 +6736,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     private fun adoptBackgroundSession(): Boolean {
         val snapshot = CarPlayBackgroundSession.snapshot() ?: return false
         if (snapshot.controller.isClosed()) {
+            snapshot.runtime?.close()
             CarPlayBackgroundSession.clear(snapshot.controller)
             return false
         }
@@ -6263,9 +6750,16 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             createSessionListener(generation),
             createStatusReporter(generation),
         )
+        attachUltraScene(snapshot.runtime)
+        ultraRun = snapshot.run
+        ultraMainVideoSize = snapshot.sink.outputSize(SCREEN_TYPE_MAIN) ?: snapshot.mainSize
+        ultraClusterWatchdog = snapshot.watchdog
+        bindFirstOutput(snapshot.sink, generation)
         snapshot.sink.setScreenStreamActiveChangedListener { type, active ->
-            onScreenStreamStateChanged(restartGeneration, type, active)
+            onScreenStreamStateChanged(generation, type, active)
         }
+        applyUltraVideoFit()
+        logDisplayGeometry("adoptBackgroundSession")
         currentSurface?.let(::attachSurface)
         val serviceReused = snapshot.controller.hasActiveAirPlayAttachment()
         appendLog(
@@ -6286,11 +6780,29 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         return true
     }
 
-    private fun startCarPlay(size: DisplaySize) {
+    private fun startCarPlay(size: DisplaySize, retry: UltraMainRetry? = null) {
         if (shuttingDown.get() || menuOpen || handshakeResetInProgress || controller != null) return
+        // 控制器始终从用户窗口起步；兼容重试只在匹配的单个 AirPlay 会话中生效。
+        ultraClusterWatchdog = com.hpplay.cluster.UltraClusterWatchdog()
+        logDisplayGeometry("startCarPlay")
         val controllerGeneration = restartGeneration
         val config = createRuntimeConfig()
-        val airPlayConfig = createAirPlayConfig(size)
+        val airPlayConfig = createAirPlayConfig(size).copy(ultraRetry = retry)
+        ultraMainVideoSize = if (clusterUltraThemeEnabled) {
+            AirPlayWindowSize(airPlayConfig.main.widthPixels, airPlayConfig.main.heightPixels)
+        } else null
+        applyUltraVideoFit()
+        if (clusterUltraThemeEnabled) {
+            ultraRun = SystemClock.elapsedRealtime()
+            ultraHistory.record(ultraRun, UltraStartupLog.Event.START, window = windowSize(size),
+                requested = ultraMainVideoSize, ordinary = airPlayConfig.ordinaryMain, reason = retry?.reason,
+                displayId = videoPane?.display?.displayId)
+            Log.i(TAG, "Ultra adaptive=$adaptiveUltraMain panel=${airPlayConfig.mainPanelUid} " +
+                "clusterStream=${airPlayConfig.clusterVideoUuid} clusterPlugin=${airPlayConfig.theme?.clusterDisplayUuid} " +
+                "stream=${airPlayConfig.theme?.mainDisplayUuid} main=$ultraMainVideoSize fallback=$ultraFallbackReason " +
+                "transitionRequested=$ultraMainTransitionRequested target=${airPlayConfig.mainWindowAreaIndex} " +
+                "initial=${airPlayConfig.main.initialViewArea} areas=${airPlayConfig.main.viewAreas} safe=${airPlayConfig.main.safeArea}")
+        }
         val locationProvider: Iap2LocationProvider? =
             if (config.locationReportingEnabled) {
                 AndroidCarPlayLocationProvider(this)
@@ -6326,11 +6838,11 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 "mfi=${config.mfiTarget}",
         )
         val renderer = createMediaSink(
-            videoWidth = airPlayConfig.main.widthPixels,
-            videoHeight = airPlayConfig.main.heightPixels,
+            config = airPlayConfig,
             controllerGeneration = controllerGeneration,
         )
         sink = renderer
+        bindFirstOutput(renderer, controllerGeneration)
         currentSurface?.let(::attachSurface)
         val media = createMediaEngine(renderer)
         val pairings = AirPlayPersistence.loadPairings(this) { id, key ->
@@ -6351,7 +6863,10 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             locationProvider = locationProvider,
         )
         controller = next
-        CarPlayBackgroundSession.store(next, renderer, size.width, size.height)
+        CarPlayBackgroundSession.store(CarPlayBackgroundSession.Snapshot(
+            next, renderer, size.width, size.height, ultraMainVideoSize, ultraRun,
+            ultraThemeRuntime, ultraClusterWatchdog,
+        ))
         if (airPlayConfig.videoInCar) CarPlayVideo.attach(this, next, this)
         next.start()
         // The band collapses into the slim strip while projecting; one re-apply keeps the
@@ -6360,8 +6875,9 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     private fun syncAirPlayDarkMode() {
-        val session = activeAirPlaySession ?: return
         val night = darkMode
+        ultraThemeRuntime?.uiSync?.mainNightMode = night
+        val session = activeAirPlaySession ?: return
         airPlayCommandExecutor.execute {
             try {
                 val sent = session.setNightMode(night)
@@ -6373,23 +6889,6 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 Log.w(TAG, "Could not send AirPlay dark mode update", error)
             }
         }
-    }
-
-    /**
-     * Switches the interface theme (design "05 · hybrid adaptive").
-     *
-     * Rebuilds the settings overlay in place so an open category and any pending edits survive, and
-     * keeps the AirPlay night-mode hint in step.
-     */
-    private fun applyUiTheme(theme: UiTheme) {
-        val nextDark = resolveDarkMode(theme, resources.configuration.uiMode)
-        val changed = theme != uiTheme || nextDark != darkMode
-        uiTheme = theme
-        if (!changed) return
-        darkMode = nextDark
-        palette = SettingsPalette.of(darkMode)
-        rebuildSettingsMenuForTheme()
-        syncAirPlayDarkMode()
     }
 
     /** Switches the interface language; recreates the activity so resources re-resolve. */
@@ -6421,10 +6920,51 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         return File(filesDir, AUDIO_CAPTURE_DIRECTORY)
     }
 
+    /** Fit the current video, never the cluster. A 1080-line frame can still contain baked-in bars. */
+    private fun applyUltraVideoFit() {
+        val view = videoView ?: return
+        val pane = videoPane ?: return
+        if (!clusterUltraThemeEnabled) {
+            fitVideoChildren(view, gestureOverlay, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            return
+        }
+        if (pane.width <= 0 || pane.height <= 0) return
+        val window = AirPlayWindowSize(pane.width, pane.height)
+        val source = ultraMainVideoSize ?: if (adaptiveUltraMain) window else AirPlayWindowSize(
+            com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_WIDTH,
+            com.hpplay.cluster.ClusterHudSpec.THEME_REFERENCE_HEIGHT,
+        )
+        val fit = AirPlayWindowAdaptation.fit(source, window)
+        fitVideoChildren(view, gestureOverlay, fit.width, fit.height)
+    }
+
+    /** Sets the video + touch layer to [width] x [height] centred in videoPane, without churn. */
+    private fun fitVideoChildren(video: TextureView, overlay: View?, width: Int, height: Int) {
+        val gravity = if (width == FrameLayout.LayoutParams.MATCH_PARENT) Gravity.TOP or Gravity.START else Gravity.CENTER
+        for (child in listOfNotNull(video, overlay)) {
+            val lp = child.layoutParams as? FrameLayout.LayoutParams ?: continue
+            if (lp.width == width && lp.height == height && lp.gravity == gravity) continue
+            lp.width = width
+            lp.height = height
+            lp.gravity = gravity
+            child.layoutParams = lp
+        }
+    }
+
     private fun scheduleDisplaySize(width: Int, height: Int) {
         if (width <= 0 || height <= 0 || shuttingDown.get()) return
-        val size = DisplaySize(width, height)
-        if (size == activeDisplaySize || size == pendingDisplaySize) return
+        // Never feed a fitted TextureView back into negotiation. Only the host pane owns size.
+        val pane = videoPane
+        val size = if (clusterUltraThemeEnabled && pane != null && pane.width > 0 && pane.height > 0) {
+            DisplaySize(pane.width, pane.height)
+        } else DisplaySize(width, height)
+        if (size == activeDisplaySize) {
+            pendingDisplaySize = null
+            mainHandler.removeCallbacks(applyDisplaySize)
+            return
+        }
+        if (size == pendingDisplaySize) return
+        Log.i(TAG, "scheduleDisplaySize $size active=$activeDisplaySize pending=$pendingDisplaySize")
         pendingDisplaySize = size
         mainHandler.removeCallbacks(applyDisplaySize)
         mainHandler.postDelayed(applyDisplaySize, DISPLAY_CHANGE_DEBOUNCE_MILLIS)
@@ -6432,12 +6972,32 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
 
     /** Size CarPlay should advertise for [window]; prefers a previously learned window size. */
     private fun displaySizeForWindow(window: DisplaySize): DisplaySize {
+        // Adaptive Ultra requests the live pane, not a previous split-screen size. The signed
+        // compatibility path overrides only the advertised canvas in createAirPlayConfig.
+        if (clusterUltraThemeEnabled) return window
         if (!multiWindowAdaptive || !isMultiWindowWindow(window)) return window
         val learned = DisplaySize(learnedWindowWidthPixels, learnedWindowHeightPixels)
         return if (learned.width > 0 && learned.height > 0) learned else window
     }
 
+    private fun canReuseUltraScreens(target: DisplaySize): Boolean {
+        if (!adaptiveUltraMain || !hasMainPicture() || SCREEN_TYPE_ALT !in activeScreenStreamTypes) return false
+        val session = activeAirPlaySession ?: return false
+        if (!session.ultraThemeDriven || ultraThemeRuntime?.uiSync?.isReady != true) return false
+        val running = CarPlayBackgroundSession.snapshot() ?: return false
+        if (running.controller !== controller || running.width <= 0 || running.height <= 0) return false
+        return AirPlayWindowAdaptation.canReuseMain(
+            AirPlayWindowSize(running.width, running.height), windowSize(target),
+            running.sink.outputSize(SCREEN_TYPE_MAIN), session.mainViewArea,
+        )
+    }
+
     private fun applyDisplaySize(size: DisplaySize) {
+        Log.i(
+            TAG,
+            "applyDisplaySize ${size.width}x${size.height} active=$activeDisplaySize " +
+                "multi=${isMultiWindowWindow(size)} target=${displaySizeForWindow(size)}",
+        )
         if (shuttingDown.get() || size == activeDisplaySize) return
         val previous = activeDisplaySize
         val target = displaySizeForWindow(size)
@@ -6459,7 +7019,14 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
                 "Display updated while handshake is reset: " +
                     "${previous.width}x${previous.height} -> ${target.width}x${target.height}",
             )
-        } else if (multiWindowAdaptive && multiWindowReconnect && isMultiWindowWindow(target)) {
+        } else if (clusterUltraThemeEnabled && !adaptiveUltraMain) {
+            // The signed 1920x720 stream does not depend on window geometry. Resizing its
+            // rectangle must not tear down the instrument stream or learn a bogus split size.
+            applyUltraVideoFit()
+        } else if (canReuseUltraScreens(target)) {
+            applyUltraVideoFit()
+            appendLog("Proportional main resize ${target.width}x${target.height}; keeping both Ultra streams")
+        } else if (!clusterUltraThemeEnabled && multiWindowAdaptive && multiWindowReconnect && isMultiWindowWindow(target)) {
             // Picture-in-picture / split screen: hand the resize to the dedicated path so it can
             // learn the window size and rebuild the session once, without a duplicate reconnect.
             reconcileWindowSize(target)
@@ -6486,6 +7053,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     private fun maybeStartCarPlay() {
+        if (restartInProgress || deferredRestart != null) return
         // Single chokepoint for AUTO: the answer can change between calls (a phone plugged in while
         // the app was backgrounded, a settings change), so re-resolve before deciding what to wait on.
         refreshTransportResolution()
@@ -6507,10 +7075,14 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         startCarPlay(size)
     }
 
+    private fun cancelPendingReconnect() {
+        pendingReconnect?.let { mainHandler.removeCallbacks(it) }
+        pendingReconnect = null
+    }
+
     private fun reconnectAfterLoss(reason: String) {
         if (shuttingDown.get() || menuOpen || handshakeResetInProgress) return
-        if (reconnectScheduled) return
-        reconnectScheduled = true
+        if (pendingReconnect != null) return
         val generation = restartGeneration
         val baseDelayMillis = if (reason.contains("iAP tunnel", ignoreCase = true)) {
             IAP_TUNNEL_RECONNECT_DELAY_MILLIS
@@ -6531,44 +7103,55 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             baseDelayMillis
         }
         appendLog("$reason; retrying in ${delayMillis}ms")
-        mainHandler.postDelayed(
-            {
-                reconnectScheduled = false
-                if (
-                    shuttingDown.get() ||
-                    menuOpen ||
-                    handshakeResetInProgress ||
-                    generation != restartGeneration
-                ) {
-                    return@postDelayed
-                }
-                restartCarPlay(getString(R.string.stage_reconnecting_after, reason))
-            },
-            delayMillis,
-        )
+        val task = Runnable {
+            pendingReconnect = null
+            if (generation != restartGeneration || shuttingDown.get() || menuOpen || handshakeResetInProgress) return@Runnable
+            restartCarPlay(getString(R.string.stage_reconnecting_after, reason))
+        }
+        pendingReconnect = task
+        mainHandler.postDelayed(task, delayMillis)
     }
 
     /** Full-stack fallback when an AirPlay-only reconnect is unavailable. */
-    private fun restartCarPlay(reason: String) {
+    private fun restartCarPlay(reason: String, retry: UltraMainRetry? = null) {
         if (shuttingDown.get() || menuOpen || handshakeResetInProgress) return
+        cancelPendingReconnect()
+        if (!hostResumed) {
+            deferredRestart = PendingRestart(reason, retry)
+            appendLog("$reason; deferred until host is foreground")
+            return
+        }
         val size = activeDisplaySize ?: return
+        deferredRestart = null
         appendLog(reason)
         activeScreenStreamTypes.clear()
         cancelVideoStallWatchdog()
+        cancelUltraClusterWatchdog()
         setConnectionStage(reason)
         Log.i(TAG, "$reason; rebuilding stack at ${size.width}x${size.height}")
         val generation = ++restartGeneration
+        restartInProgress = true
+        val oldCapture = detachClusterOutput()
         val oldController = controller
         val oldSink = sink
         CarPlayBackgroundSession.clear(oldController)
+        activeAirPlaySession = null
         controller = null
         sink = null
         teardownExecutor.execute {
+            oldCapture?.close()
             oldController?.close()
             oldController?.awaitClosed(CONTROLLER_CLOSE_TIMEOUT_MILLIS)
             oldSink?.close()
             runOnUiThread {
-                if (!shuttingDown.get() && generation == restartGeneration) startCarPlay(size)
+                if (shuttingDown.get() || generation != restartGeneration) return@runOnUiThread
+                restartInProgress = false
+                if (!hostResumed) {
+                    deferredRestart = PendingRestart(reason, retry)
+                    appendLog("$reason; deferred until host is foreground")
+                } else {
+                    startCarPlay(activeDisplaySize ?: size, retry)
+                }
             }
         }
     }
@@ -6576,8 +7159,6 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     private fun openSettingsMenu() {
         if (menuOpen || shuttingDown.get()) return
         stopMicrophoneGainTest()
-        // The rail row prints whatever we know at build time, so make sure a probe is in flight.
-        refreshRailPresence()
         settingsBaseline = captureSettingsBaseline()
         menuOpen = true
         handshakeResetInProgress = true
@@ -6591,16 +7172,28 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         )
         updateHotspotStatusBlock()
         val generation = ++restartGeneration
+        cancelPendingReconnect()
+        restartInProgress = false
+        deferredRestart = null
         controller?.sendTouch(emptyList())
+        // 打开设置将拆除会话；先保存入站订阅和手机选择，避免诊断页只看到已清空的状态。
+        lastClusterDiagnostics = clusterHudCapture?.diagnostics().orEmpty() + mapOf(
+            "phoneComponent" to ultraThemeRuntime?.uiSync?.diagnostics()?.get("phoneComponent"),
+            "subscribedIds" to ultraThemeRuntime?.vehicleState?.diagnostics()?.get("subscribedIds"),
+        )
+        val oldCapture = detachClusterOutput()
         val oldController = controller
         val oldSink = sink
         CarPlayBackgroundSession.clear(oldController)
+        activeAirPlaySession = null
         controller = null
         sink = null
         activeScreenStreamTypes.clear()
         cancelVideoStallWatchdog()
+        cancelUltraClusterWatchdog()
         setConnectionStage(getString(R.string.stage_reconnecting_after_settings))
         gestureOverlay?.visibility = View.GONE
+        applyThemeMode()
         settingsMenu?.visibility = View.VISIBLE
         syncMicrophoneGainControls()
         microphoneTestButton?.isEnabled = false
@@ -6610,6 +7203,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         updateResolutionMenu()
         teardownExecutor.execute {
             try {
+                oldCapture?.close()
                 oldController?.close()
                 oldController?.awaitClosed(CONTROLLER_CLOSE_TIMEOUT_MILLIS)
             } finally {
@@ -6675,6 +7269,8 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         if (!menuOpen) return
         stopMicrophoneGainTest()
         menuOpen = false
+        // 新采集器由下一次 attachSurface 创建，避免和仍在退出的旧输出同时连接基座。
+        if (!clusterUltraThemeEnabled) releaseClusterHudCapture()
         settingsMenu?.visibility = View.GONE
         gestureOverlay?.visibility = View.VISIBLE
         updateDebugOverlays()
@@ -6707,12 +7303,15 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
 
     private fun shutdown(terminateProcess: Boolean, reason: String) {
         if (!shuttingDown.compareAndSet(false, true)) return
+        releaseClusterHudCapture()
+        cancelUltraClusterWatchdog()
         stopMicrophoneGainTest()
         restartGeneration += 1
         mainHandler.removeCallbacks(applyDisplaySize)
         val oldController = controller
         val oldSink = sink
         CarPlayBackgroundSession.clear(oldController)
+        activeAirPlaySession = null
         controller = null
         sink = null
         Log.i(TAG, "shutdown reason=$reason terminateProcess=$terminateProcess")
@@ -6731,8 +7330,152 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     }
 
     private fun attachSurface(surface: Surface) {
+        Log.i(TAG, "attachSurface ${System.identityHashCode(surface)} ultra=$clusterUltraEnabled sink=${sink != null}")
         sink?.setSurface(SCREEN_TYPE_MAIN, surface)
-        sink?.setSurface(SCREEN_TYPE_ALT, surface)
+        if (clusterUltraEnabled) {
+            ensureClusterHudCapture()?.let { capture ->
+                Log.i(
+                    TAG,
+                    "attachSurface cluster=${System.identityHashCode(capture.decoderSurface())} main=${System.identityHashCode(surface)}",
+                )
+                sink?.setSurface(SCREEN_TYPE_ALT, capture.decoderSurface())
+            }
+        } else {
+            // Legacy behaviour: an advertised alt screen, when present, uses the main surface.
+            sink?.setSurface(SCREEN_TYPE_ALT, surface)
+        }
+    }
+
+    /** 111 画面仅由 iPhone 提供；车端合成仪表读数后通过 WCV1 发给本机基座。 */
+    private fun ensureClusterHudCapture(): com.hpplay.cluster.ClusterHudCapture? {
+        if (!clusterUltraEnabled || menuOpen || settingsOnlyMode || handshakeResetInProgress) return null
+        clusterHudCapture?.let { return it }
+        return runCatching {
+            val ultra = clusterUltraThemeEnabled
+            val hub = com.hpplay.cluster.WulingHubClusterTelemetrySource(preferStream = ultra)
+            // 两种投屏模式的车况均来自仪表基座，原车空调独立发布。
+            com.hpplay.cluster.ClusterHudCapture(
+                port = com.hpplay.cluster.ClusterHudSpec.DEFAULT_HOST_PORT,
+                telemetrySource = com.hpplay.cluster.ClusterTelemetrySource {
+                    climateReader.correctDoorPositions(hub.read())
+                },
+                onVehicleState = if (ultra) com.hpplay.ultra.UltraTelemetryBus::publish else null,
+                projectionMode = if (clusterUltraThemeEnabled) {
+                    com.hpplay.cluster.ClusterProjectionMode.ULTRA
+                } else {
+                    com.hpplay.cluster.ClusterProjectionMode.NAVCAST
+                },
+                // Follow the layout / palette the phone reports over uiSync (theme picker).
+                sceneProvider = { ultraThemeRuntime?.scene },
+                themeGauges = ultraThemeGauges,
+                log = { message -> Log.i(TAG, "ClusterHud: $message") },
+                debugFrameSink = { rgba ->
+                    runCatching {
+                        val w = com.hpplay.cluster.ClusterHudSpec.WIDTH
+                        val h = com.hpplay.cluster.ClusterHudSpec.HEIGHT
+                        val pixels = IntArray(w * h)
+                        for (i in 0 until w * h) {
+                            val r = rgba[i * 4].toInt() and 0xFF
+                            val g = rgba[i * 4 + 1].toInt() and 0xFF
+                            val b = rgba[i * 4 + 2].toInt() and 0xFF
+                            val a = rgba[i * 4 + 3].toInt() and 0xFF
+                            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                        }
+                        val bitmap = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+                        val dir = File(filesDir, "debug_frames").apply { mkdirs() }
+                        File(dir, "cluster_${w}x${h}.png").outputStream().use {
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                        }
+                        Log.i(TAG, "debug frame dumped cluster=${w}x${h} dir=${dir.absolutePath}")
+                    }.onFailure { Log.w(TAG, "cluster frame dump failed", it) }
+                },
+                // 按 WulingClusterHub 开放视频接口约定：WCV1 客户端发往本机 TCP 10020（不改基座 App）。
+                publisher = com.hpplay.cluster.HubVideoWcv1Sender(
+                    log = { message -> Log.i(TAG, "ClusterHud: $message") },
+                ),
+            ).also { capture ->
+                clusterHudCapture = capture
+                startHubPageKeyClient(hub)
+                appendLog("Ultra cluster output WCV1 -> WulingClusterHub 127.0.0.1:${capture.localPort} (1280x480 fullscreen)")
+            }
+        }.getOrElse { error ->
+            Log.e(TAG, "Could not start the Wuling cluster bridge (WCV1 10020)", error)
+            appendLog("Ultra cluster bridge failed: ${error.message}")
+            null
+        }
+    }
+
+    private fun startHubPageKeyClient(hub: com.hpplay.cluster.WulingHubClusterTelemetrySource) {
+        if (!clusterUltraThemeEnabled) return
+        if (hubPageKeyClient != null) return
+        val generation = restartGeneration
+        hubPageKeyClient = com.hpplay.cluster.WulingHubPageKeyClient(
+            log = { message -> Log.i(TAG, message) },
+            onVehicleState = hub::acceptStreamState,
+        ) { prev, next, direction ->
+            mainHandler.post {
+                if (generation == restartGeneration && !shuttingDown.get() && !menuOpen && hubPageKeyClient != null) {
+                    onClusterPageKey(prev, next, direction)
+                }
+            }
+        }.also { it.start() }
+    }
+
+    /** 原画模式每次只转发一个旋钮动作；不推测手机页码，不用本地卡片补响应。 */
+    private fun onClusterPageKey(prev: Int, next: Int, direction: Int) {
+        if (!clusterUltraThemeEnabled || activeAirPlaySession?.ultraThemeDriven != true || menuOpen) return
+        val sync = ultraThemeRuntime?.uiSync ?: return
+        val queued = sync.turnClusterPage(direction) { step -> controller?.sendClusterKnobTurn(step) == true }
+        Log.i(TAG, "[cpHid] steering page_key prev=$prev next=$next direction=$direction dca=Apple queued=$queued")
+    }
+
+    private fun stopHubPageKeyClient() {
+        hubPageKeyClient?.close()
+        hubPageKeyClient = null
+    }
+
+    /** Debug-only hook: adb shell am broadcast -a com.hpplay.DEBUG_CLUSTER_PAGE --ei direction 1 */
+    private fun registerClusterDebugReceiver() {
+        if (clusterDebugReceiver != null) return
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+                intent ?: return
+                // 旧版调试广播中的 page/demo/media 不得替换手机 DCA 或注入模拟车况。
+                val direction = intent.getIntExtra("direction", 0)
+                if (direction != 1 && direction != -1) return
+                onClusterPageKey(0, 0, direction)
+            }
+        }
+        val registered = runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                receiver,
+                android.content.IntentFilter(DEBUG_CLUSTER_PAGE_ACTION),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.isSuccess
+        if (registered) {
+            clusterDebugReceiver = receiver
+            appendLog("Cluster debug page receiver registered")
+        }
+    }
+
+    /** 重连前撤掉旧输出，避免 WCV1 保活反复发送上次的表盘或读数。保留 uiSync 场景选择。 */
+    private fun detachClusterOutput(): com.hpplay.cluster.ClusterHudCapture? {
+        stopHubPageKeyClient()
+        val capture = clusterHudCapture ?: return null
+        clusterHudCapture = null
+        runCatching { sink?.clearSurface(SCREEN_TYPE_ALT, capture.decoderSurface()) }
+        return capture
+    }
+
+    private fun releaseClusterHudCapture() {
+        ultraThemeRuntime?.close()
+        ultraThemeRuntime = null
+        val capture = detachClusterOutput() ?: return
+        runCatching { capture.close() }
+        appendLog("Ultra cluster bridge stopped")
     }
 
     private fun onHostTouch(view: View, event: MotionEvent): Boolean {
@@ -6801,6 +7544,19 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             if (event.actionMasked == MotionEvent.ACTION_MOVE) {
                 val deltaX = Math.abs(pointerCentroid(event, horizontal = true) - gestureStartX)
                 val deltaY = pointerCentroid(event, horizontal = false) - gestureStartY
+                if (climateReader.supported && -deltaY >= dp(THREE_FINGER_SWIPE_DISTANCE_DP) &&
+                    -deltaY >= deltaX * THREE_FINGER_SWIPE_DIRECTION_RATIO
+                ) {
+                    // 原车空调入口不依赖状态栏开关，也不拆除投屏会话。
+                    gestureTracking = false
+                    val climate = statusRailView ?: fullScreenClimate ?: com.hpplay.rail.StatusRailView(
+                        this, SettingsPalette.of(darkMode), com.hpplay.rail.StatusRailEdge.OFF,
+                        (minOf(view.width / 960f, view.height / 840f) / resources.displayMetrics.density).coerceAtMost(1f),
+                        climateService = climateReader,
+                    ).also { fullScreenClimate = it }
+                    climate.openClimate(view)
+                    return true
+                }
                 if (
                     deltaY >= dp(THREE_FINGER_SWIPE_DISTANCE_DP) &&
                     deltaY >= deltaX * THREE_FINGER_SWIPE_DIRECTION_RATIO
@@ -6814,8 +7570,14 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
             return true
         }
 
+        if (!hasMainPicture()) return true
         val contacts = CarPlayTouchMapper.contacts(event, view.width, view.height)
         val queued = controller?.sendTouch(contacts) ?: false
+        if (event.actionMasked == MotionEvent.ACTION_UP && event.pointerCount == 1 && queued) {
+            vehicleUiRequest.tap(activeAirPlaySession, SystemClock.elapsedRealtime())
+        } else if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            vehicleUiRequest.tap(null, 0L)
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_POINTER_DOWN,
@@ -6867,35 +7629,124 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         updateDebugOverlays()
     }
 
+    private fun bindFirstOutput(renderer: AndroidMediaSink, generation: Int) {
+        // Do not wait for onSurfaceTextureUpdated to raise alpha: Android may skip drawing
+        // a fully transparent TextureView. Recheck the actual decoder/surface on the UI thread.
+        renderer.setFirstOutputListener {
+            mainHandler.post {
+                if (generation != restartGeneration || sink !== renderer || shuttingDown.get()) return@post
+                if (clusterUltraThemeEnabled) {
+                    renderer.outputSize(SCREEN_TYPE_MAIN)?.let { ultraMainVideoSize = it }
+                    applyUltraVideoFit()
+                    activeAirPlaySession?.let { session ->
+                        ultraHistory.record(ultraRun, UltraStartupLog.Event.OUTPUT, main = session.mainViewArea,
+                            cluster = session.clusterViewArea, ordinary = session.ordinaryMain)
+                    }
+                }
+                updateDebugOverlays()
+            }
+        }
+    }
+
+    private fun hasMainPicture(): Boolean {
+        return AirPlayWindowAdaptation.mainPictureReady(
+            separateCluster = clusterUltraEnabled,
+            activeStreams = activeScreenStreamTypes,
+            mainOutput = sink?.hasOutputOn(SCREEN_TYPE_MAIN, currentSurface) == true,
+        )
+    }
+
     private fun updateDebugOverlays() {
+        val waiting = !hasMainPicture()
         val showLogs = debugLogsEnabled && !menuOpen
         statusScrollView?.visibility = if (showLogs) View.VISIBLE else View.GONE
         disconnectedSettingsButton?.visibility =
-            if (!menuOpen && activeScreenStreamTypes.isEmpty()) View.VISIBLE else View.GONE
+            if (!menuOpen && waiting) View.VISIBLE else View.GONE
         // 右上角「切换协议」按钮：仅未连接时显示，链接成功后隐藏（避免驾驶中误触切协议）。
         switchProtocolButton?.visibility =
             if (!menuOpen && activeScreenStreamTypes.isEmpty()) View.VISIBLE else View.GONE
-        val showStage = !debugLogsEnabled &&
-            !menuOpen &&
-            activeScreenStreamTypes.isEmpty()
+        val showStage = !debugLogsEnabled && !menuOpen && waiting
         stageStatusView?.visibility = if (showStage) View.VISIBLE else View.GONE
         // Show the hero "connecting" card only while disconnected (no video yet).
-        val showBootCard = !menuOpen && activeScreenStreamTypes.isEmpty()
+        val showBootCard = !menuOpen && waiting
         bootCardView?.visibility = if (showBootCard) View.VISIBLE else View.GONE
         bootStatusPill?.text = bootStatusText()
         // A TextureView keeps its last decoded buffer after the producer stops, so a stream that
         // ended without a clean TEARDOWN would leave the final mirrored frame on screen forever.
         // Fade the video layer out whenever no screen stream is active; alpha keeps the view laid
         // out (so its SurfaceTexture still exists) while hiding the stale frame.
-        videoView?.alpha = if (activeScreenStreamTypes.isEmpty()) 0f else 1f
-        defaultBackgroundView?.visibility =
-            if (activeScreenStreamTypes.isEmpty()) View.VISIBLE else View.GONE
+        videoView?.alpha = if (waiting) 0f else 1f
+        defaultBackgroundView?.visibility = if (waiting) View.VISIBLE else View.GONE
     }
 
     private fun appendLog(message: String) {
         val now = System.currentTimeMillis()
         appendFileLog(message, now)
         if (debugLogsEnabled && !menuOpen) appendScreenLog(now, message)
+    }
+
+    /** Temporary geometry diagnostics: visible in logcat as I/hplay-usb. */
+    private fun logDisplayGeometry(where: String) {
+        val metrics = resources.displayMetrics
+        val maxBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager.maximumWindowMetrics.bounds
+        } else {
+            null
+        }
+        val curBounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager.currentWindowMetrics.bounds
+        } else {
+            null
+        }
+        val insets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                android.view.WindowInsets.Type.systemBars() or
+                    android.view.WindowInsets.Type.displayCutout(),
+            )
+        } else {
+            null
+        }
+        val view = videoView
+        val root = settingsRoot
+        Log.i(
+            TAG,
+            "geom[$where] displayId=${display?.displayId} view=${view?.width}x${view?.height} " +
+                "root=${root?.width}x${root?.height} metrics=${metrics.widthPixels}x${metrics.heightPixels} " +
+                "maxWm=${maxBounds?.width()}x${maxBounds?.height()} " +
+                "curWm=${curBounds?.width()}x${curBounds?.height()} " +
+                "insets=${insets?.left},${insets?.top},${insets?.right},${insets?.bottom} " +
+                "panel=${panelSize()?.let { "${it.width}x${it.height}" }} " +
+                "usable=${usablePanelSize()?.let { "${it.width}x${it.height}" }} " +
+                "active=${activeDisplaySize?.let { "${it.width}x${it.height}" }} " +
+                "pending=${pendingDisplaySize?.let { "${it.width}x${it.height}" }} " +
+                "adaptive=$multiWindowAdaptive reconnect=$multiWindowReconnect " +
+                "clusterMode=${clusterCastMode.storageValue}",
+        )
+    }
+
+    private val debugFrameDumpState = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Saves one main-preview frame and one raw cluster capture frame into the app files dir so the
+     * exact geometry of both streams can be inspected. Runs once per process.
+     */
+    private fun scheduleDebugFrameDump() {
+        if (!File(filesDir, "debug_frames.enabled").isFile) return
+        if (!debugFrameDumpState.compareAndSet(false, true)) return
+        mainHandler.postDelayed({
+            val dir = File(filesDir, "debug_frames").apply { mkdirs() }
+            videoView?.let { view ->
+                val bitmap = runCatching { view.bitmap }.getOrNull()
+                if (bitmap != null) {
+                    runCatching {
+                        File(dir, "main_${bitmap.width}x${bitmap.height}.png").outputStream().use {
+                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                        }
+                    }.onFailure { Log.w(TAG, "main frame dump failed", it) }
+                    Log.i(TAG, "debug frame dumped main=${bitmap.width}x${bitmap.height} dir=${dir.absolutePath}")
+                }
+            }
+        }, 8000L)
     }
 
     private fun appendScreenLog(timestampMillis: Long, message: String) {
@@ -6951,6 +7802,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
     private fun setLogRetention(enabled: Boolean) {
         if (enabled == logRetentionEnabled) return
         logRetentionEnabled = enabled
+        ultraHistory.persist = enabled
         AirPlayPersistence.saveLogRetentionEnabled(this, enabled)
         if (enabled) {
             openSessionLog()
@@ -7141,6 +7993,7 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
 
         const val TAG = "hplay-usb"
         private const val REQUEST_CARLIFE_PERMISSIONS = 0xCA12
+        const val DEBUG_CLUSTER_PAGE_ACTION = "com.hpplay.DEBUG_CLUSTER_PAGE"
 
         /** Exact English failure messages from the shared controller mapped to local strings. */
         val FAILURE_MESSAGE_RES: Map<String, Int> = mapOf(
@@ -7196,6 +8049,8 @@ class CarPlayHostActivity : ComponentActivity(), VideoHost {
         const val VIDEO_STALL_POLL_MILLIS = 1_000L
         const val VIDEO_STALL_TIMEOUT_MILLIS = 5_000L
         const val SESSION_INBOUND_TIMEOUT_MILLIS = 10_000L
+        const val ULTRA_WATCHDOG_POLL_MS = 1_000L
+        const val ULTRA_FRAME_RECENT_MS = 3_000L
         const val IAP_TUNNEL_RECONNECT_DELAY_MILLIS = 15_000L
         const val MAX_RECONNECT_DELAY_MILLIS = 8_000L
         const val RECONNECT_BACKOFF_THRESHOLD = 3
@@ -7238,35 +8093,30 @@ private object CarPlayBackgroundSession {
         val sink: AndroidMediaSink,
         val width: Int,
         val height: Int,
+        val mainSize: AirPlayWindowSize?,
+        val run: Long,
+        val runtime: com.hpplay.ultra.UltraThemeRuntime?,
+        val watchdog: com.hpplay.cluster.UltraClusterWatchdog,
     )
 
-    private var controller: CarPlayController? = null
-    private var sink: AndroidMediaSink? = null
-    private var width = 0
-    private var height = 0
+    @Volatile private var current: Snapshot? = null
+    val retryBudget = UltraMainRetry.Budget()
 
     @Synchronized
-    fun snapshot(): Snapshot? {
-        val currentController = controller ?: return null
-        val currentSink = sink ?: return null
-        return Snapshot(currentController, currentSink, width, height)
+    fun bind(controller: CarPlayController?, watchdog: com.hpplay.cluster.UltraClusterWatchdog, size: AirPlayWindowSize) {
+        val saved = current ?: return
+        if (saved.controller === controller) current = saved.copy(watchdog = watchdog, mainSize = size)
     }
 
+    fun snapshot(): Snapshot? = current
+
     @Synchronized
-    fun store(controller: CarPlayController, sink: AndroidMediaSink, width: Int, height: Int) {
-        this.controller = controller
-        this.sink = sink
-        this.width = width
-        this.height = height
-    }
+    fun store(snapshot: Snapshot) { current = snapshot }
 
     @Synchronized
     fun clear(expected: CarPlayController? = null) {
-        if (expected != null && controller !== expected) return
-        controller = null
-        sink = null
-        width = 0
-        height = 0
+        if (expected != null && current?.controller !== expected) return
+        current = null
     }
 }
 

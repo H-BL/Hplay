@@ -13,6 +13,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.hpplay.cluster.ClusterMediaFeed
 import com.hpplay.iap2.message.Iap2MediaRemoteCommand
 import com.hpplay.iap2.message.Iap2NowPlayingState
 import com.hpplay.iap2.message.Iap2PlaybackStatus
@@ -48,6 +49,7 @@ internal object CarPlayMediaSessionBridge {
             cachedArtwork = null
             observer to snapshot
         }
+        ClusterMediaFeed.clear()
         update.first?.invoke(update.second)
         context.applicationContext.startService(
             Intent(context.applicationContext, CarPlayMediaSessionService::class.java),
@@ -63,6 +65,7 @@ internal object CarPlayMediaSessionBridge {
             cachedArtwork = null
             observer to snapshot
         }
+        ClusterMediaFeed.clear()
         update.first?.invoke(update.second)
         context.applicationContext.stopService(
             Intent(context.applicationContext, CarPlayMediaSessionService::class.java),
@@ -102,6 +105,10 @@ internal object CarPlayMediaSessionBridge {
         it.copy(controlsAvailable = available)
     }
 
+    /** 仅使用所属控制器合并且已校对封面 ID 的快照，不从 Android 媒体会话反向采集。 */
+    @Synchronized
+    internal fun currentFor(controller: Any): CarPlayMediaSnapshot? = snapshot.takeIf { owner === controller }
+
     fun observe(observer: ((CarPlayMediaSnapshot) -> Unit)?) {
         val initial = synchronized(this) {
             this.observer = observer
@@ -114,13 +121,16 @@ internal object CarPlayMediaSessionBridge {
         synchronized(this) { commandSink }?.invoke(command) == true
 
     private inline fun update(owner: Any, transform: (CarPlayMediaSnapshot) -> CarPlayMediaSnapshot) {
+        var changed: CarPlayMediaSnapshot? = null
         val update = synchronized(this) {
             if (this.owner !== owner) return
             val next = transform(snapshot)
             if (next == snapshot) return
             snapshot = next
+            changed = next
             observer to next
         }
+        changed?.let { ClusterMediaFeed.sync(it.nowPlaying, it.artwork?.data) }
         update.first?.invoke(update.second)
     }
 }

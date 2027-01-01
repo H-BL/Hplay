@@ -2,6 +2,7 @@ package com.hpplay.transport
 
 import com.hpplay.NANOS_PER_MILLISECOND
 import com.hpplay.iap2.message.Iap2CarPlayMessages
+import com.hpplay.iap2.message.Iap2ClusterAsset
 import com.hpplay.iap2.message.Iap2HidMessages
 import com.hpplay.iap2.message.Iap2WirelessMessages
 import com.hpplay.iap2.message.Iap2WirelessSessionParameters
@@ -306,6 +307,9 @@ class Iap2WirelessControlClient(
                 deviceIdentifier = endpoint.deviceIdentifier,
                 publicKey = endpoint.publicKey,
                 sourceVersion = endpoint.sourceVersion,
+                sdkVersion = endpoint.sdkVersion,
+                clusterAsset = endpoint.clusterAsset,
+                mutualAuth = endpoint.mutualAuth,
             )
 
         private fun later(
@@ -352,6 +356,9 @@ class Iap2WirelessCarPlayEndpoint(
     val deviceIdentifier: String,
     val publicKey: String,
     val sourceVersion: String,
+    val sdkVersion: String? = null,
+    val clusterAsset: Iap2ClusterAsset? = null,
+    val mutualAuth: Boolean? = null,
 ) {
     val ipAddresses: List<String> = ipAddresses.toList()
 

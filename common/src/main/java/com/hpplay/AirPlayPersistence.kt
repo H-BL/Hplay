@@ -95,7 +95,12 @@ object AirPlayPersistence {
     private const val KEY_AIRPLAY_MIRROR_LEFT = "airplay_mirror_left"
     private const val KEY_MICROPHONE_SOURCE_AUTO = "microphone_source_auto"
     private const val KEY_VIDEO_IN_CAR = "video_in_car"
+    private const val KEY_CLUSTER_ULTRA_ENABLED = "cluster_ultra_enabled"
+    private const val KEY_CLUSTER_CAST_MODE = "cluster_cast_mode"
+    private const val KEY_ULTRA_GAUGES = "ultra_theme_gauges"
+    private const val KEY_ORDINARY_ULTRA_MAIN = "ordinary_ultra_main"
     private const val KEY_HIDE_TOP_BAR = "hide_top_bar"
+    private const val KEY_ULTRA_AUTO_FALLBACK = "ultra_auto_fallback"
     private const val KEY_HIDE_BOTTOM_BAR = "hide_bottom_bar"
     private const val KEY_SAFE_AREA_DRAW_OUTSIDE = "safe_area_draw_outside"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
@@ -856,6 +861,102 @@ object AirPlayPersistence {
     fun saveVideoInCar(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_VIDEO_IN_CAR, enabled)
+            .apply()
+    }
+
+    /**
+     * Wuling instrument bridge: advertise the 1280x480 CarPlay Ultra cluster display, forward
+     * its decoded frames as WCV1 to the WulingClusterHub head-unit app (127.0.0.1:10020) and
+     * offer the native Ultra theme protocol (uiSync + vehicleState) when the iPhone proposes it.
+     */
+    fun loadClusterCastMode(context: Context): com.hpplay.cluster.ClusterCastMode {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val stored = prefs.getString(KEY_CLUSTER_CAST_MODE, null)
+        if (stored != null) return com.hpplay.cluster.ClusterCastMode.fromStorage(stored)
+        // Migrate the legacy on/off switch: on meant the Ultra theme cluster.
+        return if (prefs.getBoolean(KEY_CLUSTER_ULTRA_ENABLED, false)) {
+            com.hpplay.cluster.ClusterCastMode.ULTRA
+        } else {
+            com.hpplay.cluster.ClusterCastMode.OFF
+        }
+    }
+
+    fun saveClusterCastMode(context: Context, mode: com.hpplay.cluster.ClusterCastMode) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_CLUSTER_CAST_MODE, mode.storageValue)
+            .putBoolean(KEY_CLUSTER_ULTRA_ENABLED, mode == com.hpplay.cluster.ClusterCastMode.ULTRA)
+            .apply()
+    }
+
+    @Deprecated("Use loadClusterCastMode", ReplaceWith("loadClusterCastMode(context).clusterEnabled"))
+    fun loadClusterUltraEnabled(context: Context): Boolean = loadClusterCastMode(context).clusterEnabled
+
+    @Deprecated("Use saveClusterCastMode")
+    fun saveClusterUltraEnabled(context: Context, enabled: Boolean) {
+        saveClusterCastMode(
+            context,
+            if (enabled) com.hpplay.cluster.ClusterCastMode.ULTRA else com.hpplay.cluster.ClusterCastMode.OFF,
+        )
+    }
+
+    fun loadUltraPinLayout(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("ultra_pin_layout", false)
+
+    fun saveUltraPinLayout(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("ultra_pin_layout", enabled).apply()
+    }
+
+    fun loadUltraScene(context: Context): com.hpplay.ultra.UltraThemeRuntime.Scene? {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val id = com.hpplay.ultra.UltraThemeCatalog.phoneLayout(prefs.getString("ultra_scene_layout", null)) ?: return null
+        val palette = prefs.getString("ultra_scene_palette", null)?.takeIf { it.isNotBlank() }
+            ?: com.hpplay.ultra.UltraThemeCatalog.layout(id)?.defaultPalette ?: return null
+        return com.hpplay.ultra.UltraThemeRuntime.Scene(id, palette)
+    }
+
+    fun saveUltraScene(context: Context, scene: com.hpplay.ultra.UltraThemeRuntime.Scene) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("ultra_scene_layout", scene.layoutId).putString("ultra_scene_palette", scene.palette).apply()
+    }
+
+    fun loadOrdinaryUltraMain(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ORDINARY_ULTRA_MAIN, true)
+
+    fun saveOrdinaryUltraMain(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ORDINARY_ULTRA_MAIN, enabled).apply()
+    }
+
+    fun loadUltraThemeGauges(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ULTRA_GAUGES, true)
+
+    fun saveUltraThemeGauges(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_ULTRA_GAUGES, enabled).apply()
+    }
+
+    // Opt in until phone-side reflow and sustained dual video have been qualified.
+    fun loadUltraAdaptiveMain(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("ultra_adaptive_main", false)
+
+    fun saveUltraAdaptiveMain(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean("ultra_adaptive_main", enabled).apply()
+    }
+
+    fun loadUltraMainTransition(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("ultra_main_transition", false)
+
+    fun saveUltraMainTransition(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("ultra_main_transition", enabled).apply()
+    }
+
+    fun loadUltraAutoFallback(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ULTRA_AUTO_FALLBACK, true)
+
+    fun saveUltraAutoFallback(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ULTRA_AUTO_FALLBACK, enabled)
             .apply()
     }
 

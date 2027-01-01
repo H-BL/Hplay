@@ -32,6 +32,7 @@ import com.hpplay.airplay.PairingStore
 import com.hpplay.iap2.message.Iap2HidMessages
 import com.hpplay.iap2.message.Iap2MediaRemoteCommand
 import com.hpplay.iap2.message.Iap2NowPlayingAccumulator
+import com.hpplay.iap2.message.Iap2ThemeAssetInfo
 import com.hpplay.iap2.session.Iap2FileTransferReceiver
 import com.hpplay.iap2.session.Iap2Session
 import com.hpplay.iap2.wire.Iap2Frame
@@ -240,6 +241,7 @@ class CarPlayController(
     private val sessionListener = object : AirPlaySessionListener {
         override fun onSessionActive(session: AirPlaySession) {
             activeSession = session
+            publishClusterMedia()
             videoListener?.let {
                 val delivery = session.setVideoPlaybackAllowed(com.hpplay.airplay.VideoInCar.allowed)
                 debugLog("video in car session allowed=${com.hpplay.airplay.VideoInCar.allowed} delivery=$delivery")
@@ -326,7 +328,10 @@ class CarPlayController(
         uiListener = listener
         uiStatusReporter = reportStatus
         mainHandler.post {
-            if (uiListener === listener) lastReportedStatus?.let(reportStatus)
+            if (uiListener !== listener || closed) return@post
+            lastReportedStatus?.let(reportStatus)
+            // A recreated Activity missed RECORD and must rebind to the existing session.
+            activeSession?.let(listener::onSessionActive)
         }
     }
 
@@ -382,6 +387,31 @@ class CarPlayController(
         }
     }
 
+    /**
+     * Steering-wheel page key: turns the CarPlay Ultra cluster knob (+1 / -1) so the iPhone
+     * switches the instrument centre content (map, media, trip, tyre pressure...). Runs on the
+     * input executor so it stays ordered with touch reports.
+     */
+    fun sendClusterKnobTurn(direction: Int): Boolean {
+        if (closed) return false
+        val session = activeSession ?: return false
+        return try {
+            touchExecutor.execute { session.sendClusterKnobTurn(direction) }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+
+    private fun publishClusterMedia() {
+        val session = activeSession ?: return
+        if (closed || !session.themeVehicleStateOn) return
+        val current = CarPlayMediaSessionBridge.currentFor(this) ?: return
+        val track = current.nowPlaying.takeIf { current.controlsAvailable }
+        val cover = current.artwork?.takeIf { it.fileTransferId == track?.artworkFileTransferId }
+        media.onNowPlaying(session, track, cover?.data)
+    }
 
     private fun onIap2Incoming(frame: Iap2Frame) {
         if (frame.messageId != NOW_PLAYING_UPDATE) return
@@ -395,6 +425,7 @@ class CarPlayController(
                 this,
                 nowPlayingTitle.apply(state, titleFrame.hasTitle, titleFrame.title),
             )
+            publishClusterMedia()
         } catch (error: RuntimeException) {
             debugLog("Could not decode iAP2 NowPlayingUpdate", error)
         }
@@ -404,6 +435,7 @@ class CarPlayController(
         startFileTransferReceiver(session)
         activeMediaRemoteSession = session
         CarPlayMediaSessionBridge.setControlsAvailable(this, true)
+        publishClusterMedia()
     }
 
     private fun deactivateMediaRemote(session: Iap2Session) {
@@ -411,6 +443,7 @@ class CarPlayController(
         if (activeMediaRemoteSession !== session) return
         activeMediaRemoteSession = null
         CarPlayMediaSessionBridge.setControlsAvailable(this, false)
+        publishClusterMedia()
     }
 
     private fun startFileTransferReceiver(session: Iap2Session) {
@@ -427,6 +460,7 @@ class CarPlayController(
                         artwork.fileTransferId,
                         artwork.bytes,
                     )
+                    if (activeMediaRemoteSession === session) publishClusterMedia()
                 },
                 onLog = ::debugLog,
             ).also { fileTransferReceivers[session] = it }
@@ -1020,6 +1054,7 @@ class CarPlayController(
             val identification = config.identification.copy(
                 wireless = Iap2WirelessIdentification(hostBluetoothMac, hotspotInfo.ssid),
             )
+            val themeAsset = Iap2ThemeAssetInfo.parse(identification.themeAssetIdentifier)
             val endpoint = Iap2WirelessCarPlayEndpoint(
                 ssid = hotspotInfo.ssid,
                 passphrase = hotspotInfo.passphrase,
@@ -1030,6 +1065,10 @@ class CarPlayController(
                 deviceIdentifier = deviceIdentifier,
                 publicKey = identity.publicKeyHex,
                 sourceVersion = airPlayConfig.sourceVersion,
+                sdkVersion = themeAsset?.sdkVersion,
+                clusterAsset = themeAsset?.clusterAsset,
+                // MFi4 SIGMA-I /auth-setup is implemented, so tell iOS we support mutual auth.
+                mutualAuth = true,
             )
             wirelessIdentification = identification
             wirelessAirPlayEndpoint = endpoint
@@ -1524,12 +1563,16 @@ class CarPlayController(
 
             val mfi = mfiSession?.client
                 ?: throw IphoneUsbException.DeviceUnavailable("MFi coprocessor client is unavailable")
+            val themeAsset = Iap2ThemeAssetInfo.parse(config.identification.themeAssetIdentifier)
             val endpoint = Iap2WiredCarPlayEndpoint(
                 ipv6Addresses = listOf(config.linkLocal),
                 airPlayPort = airPlayConfig.port,
                 publicKey = identity.publicKeyHex,
                 sourceVersion = airPlayConfig.sourceVersion,
                 deviceIdentifier = ncmHostMac.macString(),
+                sdkVersion = themeAsset?.sdkVersion,
+                clusterAsset = themeAsset?.clusterAsset,
+                mutualAuth = true,
             )
             onStatus(CarPlayStatus.RunningControl)
             debugLog("wired iAP2 control starting")

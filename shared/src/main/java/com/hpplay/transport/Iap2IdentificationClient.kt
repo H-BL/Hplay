@@ -57,6 +57,8 @@ data class Iap2IdentificationConfig(
     /** USB-IF identity used by StartHID; defaults match this app's existing AirPlay HID identity. */
     val hidVendorIdentifier: Int = 2,
     val hidProductIdentifier: Int = 1,
+    /** CarPlay Ultra theme asset ("<hex>:<version>:<osVersion>"); null advertises no theme. */
+    val themeAssetIdentifier: String? = null,
 ) {
     constructor(
         name: String,
@@ -217,6 +219,9 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
                         void(2)
                         u8(3, config.carPlayUsbInterfaceNumber)
                         void(4)
+                        // CarPlay Ultra: sub-param 4 + 5 both void marks SupportsThemeAssets on iOS.
+                        void(5)
+                        config.themeAssetIdentifier?.let { string(6, it) }
                     }
                 } else {
                     group(17) {
@@ -249,6 +254,7 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
                         u16(3, 1)
                         void(4)
                         void(5)
+                        config.themeAssetIdentifier?.let { string(6, it) }
                     }
                 }
             }

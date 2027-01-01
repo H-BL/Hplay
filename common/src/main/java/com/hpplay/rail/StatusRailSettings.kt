@@ -32,7 +32,6 @@ object StatusRailSettings {
     private const val KEY_STRATEGY = "strategy"
     private const val KEY_COMPONENTS = "components"
     private const val KEY_ORDER = "component_order"
-    private const val KEY_SHOW_SEAT = "show_seat"
     private const val KEY_SHOW_SCENE = "show_scene"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_BAND_STYLE = "band_style"
@@ -46,15 +45,15 @@ object StatusRailSettings {
 
     /** Every available component. Readouts and controls are peers. */
     val COMPONENTS = listOf(
-        "soc", "range", "gear", "speed", "doors", "sentry", "temp", "trip", "location", "media",
-        "ac", "seat", "fog", "drive", "tailgate", "scene",
+        "soc", "range", "gear", "speed", "doors", "sentry", "climate", "trip", "power", "charging", "media",
+        "ac", "fog", "drive", "tailgate", "scene",
     )
 
     /** Components that act on the car instead of only showing a reading. */
-    val CONTROLS = setOf("ac", "seat", "fog", "drive", "tailgate", "scene")
+    val CONTROLS = setOf("ac", "fog", "drive", "tailgate", "scene")
 
     val DEFAULT_COMPONENTS = listOf(
-        "soc", "range", "gear", "speed", "doors", "sentry", "seat", "fog", "ac", "drive",
+        "soc", "range", "gear", "speed", "doors", "sentry", "fog", "ac", "drive",
     )
 
     fun loadEdge(context: Context): StatusRailEdge {
@@ -114,12 +113,6 @@ object StatusRailSettings {
 
     fun saveBandStyle(context: Context, style: BandStyle) {
         prefs(context).edit().putString(KEY_BAND_STYLE, style.name.lowercase()).apply()
-    }
-
-    fun showSeatSection(context: Context): Boolean = prefs(context).getBoolean(KEY_SHOW_SEAT, true)
-
-    fun saveShowSeatSection(context: Context, show: Boolean) {
-        prefs(context).edit().putBoolean(KEY_SHOW_SEAT, show).apply()
     }
 
     fun showSceneSection(context: Context): Boolean = prefs(context).getBoolean(KEY_SHOW_SCENE, true)

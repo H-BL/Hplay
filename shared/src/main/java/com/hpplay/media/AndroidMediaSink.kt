@@ -25,8 +25,11 @@ import com.hpplay.airplay.VideoCodec
 import com.hpplay.airplay.toHexString
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * Android rendering backend for the CarPlay media engine. Video frames are
@@ -36,8 +39,7 @@ import java.util.concurrent.LinkedBlockingQueue
 class AndroidMediaSink(
     private val context: Context,
     surface: Surface? = null,
-    private val videoWidth: Int = 1280,
-    private val videoHeight: Int = 720,
+    private val videoSizes: com.hpplay.airplay.CarPlayVideoSizes,
     private val preferSoftwareHevcDecoder: Boolean = false,
     private val advancedAudioChannelMapping: Boolean = false,
     /** User override for the navigation bus; AUTO keeps the automatic audio-type mapping. */
@@ -93,6 +95,7 @@ class AndroidMediaSink(
 
     fun setSurface(type: Int, surface: Surface) {
         surfaces[type] = surface
+        Log.i("hplay-usb", "setSurface type=$type surface=${System.identityHashCode(surface)} decoder=${videoDecoders[type] != null}")
         videoDecoders[type]?.setSurface(surface)
     }
 
@@ -100,9 +103,20 @@ class AndroidMediaSink(
         if (surfaces.remove(type, surface)) videoDecoders[type]?.setSurface(null)
     }
 
+    private val activeScreens = ConcurrentHashMap.newKeySet<Int>()
+    @Volatile private var firstOutputListener: (() -> Unit)? = null
+
     fun setScreenStreamActiveChangedListener(listener: ((Int, Boolean) -> Unit)?) {
         screenStreamActiveChanged = listener
+        if (listener != null) activeScreens.forEach { listener(it, true) }
     }
+
+    fun setFirstOutputListener(listener: (() -> Unit)?) {
+        firstOutputListener = listener
+    }
+
+    fun hasOutputOn(type: Int, surface: Surface?): Boolean =
+        surface != null && surface.isValid && videoDecoders[type]?.renderedSurface === surface
 
     override fun onVideoRecoveryHandler(type: Int, requestKeyFrame: (() -> Boolean)?) {
         if (requestKeyFrame == null) videoRecoveryHandlers.remove(type)
@@ -118,9 +132,16 @@ class AndroidMediaSink(
         videoDecoder(type).configure(codec, codecData)
     }
 
-    override fun onVideoFrame(type: Int, naluBytes: ByteArray) {
+    override fun onVideoFrame(type: Int, naluBytes: ByteArray) = submitVideo(type, naluBytes, null)
+
+    override fun onVideoFrame(type: Int, naluBytes: ByteArray, senderPtsUs: Long, onRendered: (Long) -> Unit) {
+        val stamp = if (type == 111 && senderPtsUs > 0L) VideoFrameTimeline.Stamp(senderPtsUs, onRendered) else null
+        submitVideo(type, naluBytes, stamp)
+    }
+
+    private fun submitVideo(type: Int, naluBytes: ByteArray, stamp: VideoFrameTimeline.Stamp?) {
         lastVideoFrameNs = System.nanoTime()
-        videoDecoder(type).submit(naluBytes)
+        videoDecoder(type).submit(naluBytes, stamp)
     }
 
     override fun onScreenStreamActive(type: Int, active: Boolean) {
@@ -133,8 +154,17 @@ class AndroidMediaSink(
             // is still detected as stalled.
             lastVideoFrameNs = System.nanoTime()
         }
+        if (active) activeScreens.add(type) else activeScreens.remove(type)
         screenStreamActiveChanged?.invoke(type, active)
     }
+
+    /** Do not let a live instrument stream hide a stalled main decoder, or vice versa. */
+    fun hasRecentOutput(type: Int, maxAgeMs: Long): Boolean {
+        val last = videoDecoders[type]?.lastOutputNs ?: return false
+        return last != 0L && System.nanoTime() - last <= maxAgeMs * 1_000_000L
+    }
+
+    fun outputSize(type: Int) = videoDecoders[type]?.visibleSize
 
     /** Milliseconds since the last video frame, or -1 when no screen stream is active. */
     fun videoFrameAgeMillis(): Long {
@@ -238,6 +268,9 @@ class AndroidMediaSink(
 
     fun close() {
         lastVideoFrameNs = 0L
+        firstOutputListener = null
+        screenStreamActiveChanged = null
+        activeScreens.clear()
         videoDecoders.values.forEach(VideoDecoder::close)
         videoDecoders.clear()
         videoRecoveryHandlers.clear()
@@ -253,12 +286,17 @@ class AndroidMediaSink(
 
     private fun videoDecoder(type: Int): VideoDecoder =
         videoDecoders.computeIfAbsent(type) {
+            val surface = surfaces[type] ?: defaultSurface
+            Log.i("hplay-usb", "create decoder type=$type surface=${surface?.let { System.identityHashCode(it) }}")
+            val requested = videoSizes.forStream(type)
             VideoDecoder(
-                surfaces[type] ?: defaultSurface,
-                videoWidth,
-                videoHeight,
+                type,
+                surface,
+                requested.width,
+                requested.height,
                 preferSoftwareHevcDecoder,
                 requestKeyFrame = { videoRecoveryHandlers[type]?.invoke() ?: false },
+                onFirstOutput = { firstOutputListener?.invoke() },
             )
         }
 
@@ -280,23 +318,35 @@ class AndroidMediaSink(
 
 private sealed interface VideoJob {
     data class Config(val codec: VideoCodec, val codecData: ByteArray) : VideoJob
-    data class Frame(val nalus: ByteArray, val receivedUs: Long) : VideoJob
+    data class Frame(val nalus: ByteArray, val receivedUs: Long, val stamp: VideoFrameTimeline.Stamp?) : VideoJob
 }
 
 /** Serial MediaCodec video decoder: one worker owns configure and frame feeding. */
 private class VideoDecoder(
+    private val type: Int,
     surface: Surface?,
     private val width: Int,
     private val height: Int,
     private val preferSoftwareHevcDecoder: Boolean,
     private val requestKeyFrame: () -> Boolean,
+    private val onFirstOutput: () -> Unit,
 ) : Closeable {
+    @Volatile var renderedSurface: Surface? = null
+        private set
+    @Volatile var lastOutputNs = 0L
+        private set
+    @Volatile var visibleSize: com.hpplay.airplay.AirPlayWindowSize? = null
+        private set
     private val queue = VideoWorkQueue<VideoJob>(8)
     @Volatile private var running = true
     @Volatile private var decoder: MediaCodec? = null
     private var pump: VideoDecodePump? = null
     private var syncGate: VideoSyncGate? = null
     private var pendingSinceNs = 0L
+    // VideoDecodePump retains exactly one input across retries. Only commit its stamp once queued.
+    private var pendingStamp: VideoFrameTimeline.Stamp? = null
+    private var frameTimes: VideoFrameTimeline? = null
+    private var renderCallbacks: ThreadPoolExecutor? = null
     private var lastPtsUs = 0L
     private var statsStartNs = System.nanoTime()
     private var inputCount = 0
@@ -320,8 +370,8 @@ private class VideoDecoder(
         queue.control(VideoJob.Config(codec, codecData.copyOf()))
     }
 
-    fun submit(nalus: ByteArray) {
-        queue.frame(VideoJob.Frame(nalus, System.nanoTime() / 1000))
+    fun submit(nalus: ByteArray, stamp: VideoFrameTimeline.Stamp?) {
+        queue.frame(VideoJob.Frame(nalus, System.nanoTime() / 1000, stamp))
     }
 
     fun setSurface(surface: Surface?) {
@@ -456,14 +506,19 @@ private class VideoDecoder(
                 check(bytes.size <= input.remaining()) { "Video access unit exceeds decoder input capacity" }
                 input.put(bytes)
                 next.queueInputBuffer(index, 0, bytes.size, presentationTimeUs, 0)
+                pendingStamp?.let { stamp ->
+                    val timeline = frameTimes ?: VideoFrameTimeline().also { frameTimes = it }
+                    timeline.record(presentationTimeUs, stamp)
+                    pendingStamp = null
+                }
                 inputCount++
                 return true
             }
         })
-        Log.i(TAG, "video SPS parameters=$parameters negotiated=${width}x$height inputFormat=$format")
+        Log.i(TAG, "video SPS type=$type parameters=$parameters negotiated=${width}x$height inputFormat=$format")
         renderedFrameLogged = false
         submittedFrameLogged = false
-        Log.i(TAG, "video decoder configured name=${next.name} mime=$mime; waiting for random access")
+        Log.i(TAG, "video decoder configured type=$type name=${next.name} mime=$mime; waiting for random access")
     }
 
     private fun createDecoder(mime: String): MediaCodec {
@@ -488,16 +543,18 @@ private class VideoDecoder(
     private fun changeSurface(surface: Surface?) {
         if (outputSurface === surface) return
         outputSurface = surface
+        renderedSurface = null
+        lastOutputNs = 0L
         if (surface == null) {
             releaseDecoder()
-            Log.i(TAG, "video decoder detached from surface")
+            Log.i(TAG, "video decoder detached from surface type=$type")
             return
         }
         val codec = decoder
         if (codec != null) {
             try {
                 codec.setOutputSurface(surface)
-                Log.i(TAG, "video decoder output surface updated")
+                Log.i(TAG, "video decoder output surface updated type=$type")
                 return
             } catch (error: Exception) {
                 Log.w(TAG, "video decoder output surface update failed; reconfiguring", error)
@@ -542,6 +599,7 @@ private class VideoDecoder(
         }
         lastPtsUs = maxOf(lastPtsUs + 1, frame.receivedUs)
         activePump.submit(annexB, lastPtsUs)
+        pendingStamp = frame.stamp
         pendingSinceNs = System.nanoTime()
         activePump.tick()
     }
@@ -559,6 +617,14 @@ private class VideoDecoder(
                     outputCount++
                     maxOutputAgeUs = maxOf(maxOutputAgeUs, System.nanoTime() / 1000 - info.presentationTimeUs)
                     codec.releaseOutputBuffer(index, render)
+                    frameTimes?.released(info.presentationTimeUs, render)?.let(::notifyRendered)
+                    if (render) {
+                        lastOutputNs = System.nanoTime()
+                        if (renderedSurface !== outputSurface) {
+                            renderedSurface = outputSurface
+                            onFirstOutput()
+                        }
+                    }
                     if (render && !renderedFrameLogged) {
                         renderedFrameLogged = true
                         Log.i(TAG, "video decoder rendered first frame bytes=${info.size}")
@@ -570,12 +636,31 @@ private class VideoDecoder(
         }
     }
 
+    private fun notifyRendered(stamp: VideoFrameTimeline.Stamp) {
+        val surface = outputSurface ?: return
+        // The Ultra runtime shares a monitor with its data channels. Never wait for it on the
+        // decoder thread; under overload keep recent acknowledgements, not a growing backlog.
+        val callbacks = renderCallbacks ?: ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(8),
+            { task -> Thread(task, "carplay-video-time").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy(),
+        ).also { renderCallbacks = it }
+        callbacks.execute {
+            if (!running || callbacks.isShutdown || requestedSurface !== surface) return@execute
+            try {
+                stamp.onRendered(stamp.senderPtsUs)
+            } catch (error: Exception) {
+                Log.w(TAG, "video render notification failed type=$type", error)
+            }
+        }
+    }
+
     private fun logVideoStats() {
         val now = System.nanoTime()
         if (now - statsStartNs < 5_000_000_000L) return
         if (inputCount + outputCount + inputRetries + syncSkips > 0) {
             val seconds = (now - statsStartNs) / 1e9
-            Log.i(TAG, "video stats inputFps=${inputCount / seconds} decodedFps=${outputCount / seconds} " +
+            Log.i(TAG, "video stats type=$type inputFps=${inputCount / seconds} decodedFps=${outputCount / seconds} " +
                 "inputRetries=$inputRetries syncSkips=$syncSkips queued=${queue.size} " +
                 "maxOutputAgeMs=${maxOutputAgeUs / 1000} waitingForSync=${syncGate?.waitingForRandomAccess}")
         }
@@ -588,9 +673,20 @@ private class VideoDecoder(
     }
 
     private fun logOutputFormat(format: MediaFormat) {
+        // Codec output may include padding, e.g. 1088 coded rows for 1080 visible rows.
+        fun dimension(key: String, start: String, end: String, requested: Int): Int {
+            val a = format.intOrNull(start)
+            val b = format.intOrNull(end)
+            val coded = format.intOrNull(key) ?: return requested
+            if (a != null && b != null && a >= 0 && b in a until coded) return b - a + 1
+            return if (coded >= requested && coded - requested < 16) requested else coded
+        }
+        val w = dimension(MediaFormat.KEY_WIDTH, "crop-left", "crop-right", width)
+        val h = dimension(MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom", height)
+        if (w > 0 && h > 0) visibleSize = com.hpplay.airplay.AirPlayWindowSize(w, h)
         Log.i(
             TAG,
-            "video decoder output format " +
+            "video decoder output format type=$type visible=${w}x$h " +
                 "size=${format.intOrNull(MediaFormat.KEY_WIDTH)}x" +
                 "${format.intOrNull(MediaFormat.KEY_HEIGHT)} " +
                 "stride=${format.intOrNull(MediaFormat.KEY_STRIDE)} " +
@@ -607,6 +703,14 @@ private class VideoDecoder(
         decoder = null
         pump = null
         syncGate = null
+        pendingStamp = null
+        frameTimes?.clear()
+        frameTimes = null
+        renderCallbacks?.let { callbacks ->
+            callbacks.queue.clear()
+            callbacks.shutdown()
+        }
+        renderCallbacks = null
         if (codec != null) {
             needsKeyFrame = true
             try {

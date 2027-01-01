@@ -102,6 +102,9 @@ object Iap2Endpoints {
                     field(2, "isSupported", Iap2WireType.VOID),
                     field(3, "interfaceNumber", Iap2WireType.U8),
                     field(4, "isAvailable", Iap2WireType.VOID),
+                    // iOS 26.1 parseTransportComponent: sub-param 5 (void) = supports theme assets.
+                    field(5, "supportsThemeAssets", Iap2WireType.VOID),
+                    field(6, "themeAssetIdentifier", Iap2WireType.STRING),
                 ),
             ),
             field(
@@ -141,7 +144,9 @@ object Iap2Endpoints {
                     field(2, "isSupported", Iap2WireType.VOID),
                     field(3, "transportIdentifier", Iap2WireType.U16),
                     field(4, "isAvailable", Iap2WireType.VOID),
-                    field(5, "isEnabled", Iap2WireType.VOID),
+                    // iOS 26.1 parseTransportComponent: sub-param 5 (void) = supports theme assets.
+                    field(5, "supportsThemeAssets", Iap2WireType.VOID),
+                    field(6, "themeAssetIdentifier", Iap2WireType.STRING),
                 ),
             ),
         ),

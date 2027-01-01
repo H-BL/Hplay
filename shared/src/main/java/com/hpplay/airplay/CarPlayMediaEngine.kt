@@ -2,6 +2,9 @@ package com.hpplay.airplay
 
 import android.util.Log
 import com.hpplay.transport.BlockingDuplexByteStream
+import com.hpplay.ultra.UltraThemeRuntime
+import com.hpplay.ultra.UltraUiSync
+import com.hpplay.ultra.UltraVehicleState
 import java.io.Closeable
 import java.io.File
 import java.net.Inet4Address
@@ -9,6 +12,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.math.BigInteger
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /** Rendering seam for the decrypted CarPlay media streams. */
 interface MediaSink {
@@ -16,6 +20,9 @@ interface MediaSink {
     fun onVideoRecoveryHandler(type: Int, requestKeyFrame: (() -> Boolean)?) {}
     fun onVideoConfig(type: Int, codecData: ByteArray) {}
     fun onVideoFrame(type: Int, naluBytes: ByteArray) {}
+    /** Only a sink that rendered this exact picture may acknowledge its sender time. */
+    fun onVideoFrame(type: Int, naluBytes: ByteArray, senderPtsUs: Long, onRendered: (Long) -> Unit) =
+        onVideoFrame(type, naluBytes)
     fun onScreenStreamActive(type: Int, active: Boolean) {}
     fun onAudioStarted(type: Int, format: AudioFormat, firstSample: Int) {}
     fun onAudioRtp(type: Int, format: AudioFormat, rtp: ByteArray, sample: Int) {}
@@ -34,6 +41,8 @@ class CarPlayMediaEngine(
     private val sink: MediaSink,
     private val microphoneEnabled: Boolean = false,
     private val audioCaptureDirectory: File? = null,
+    /** CarPlay Ultra theme protocol runtime (uiSync + vehicleStateProtocol); null disables it. */
+    private val ultra: UltraThemeRuntime? = null,
 ) : AirPlayMediaHandler {
     internal data class StreamKey(
         val session: AirPlaySession,
@@ -55,6 +64,25 @@ class CarPlayMediaEngine(
     )
 
     private val streams = ConcurrentHashMap<StreamKey, Closeable>()
+    // MediaSink keys decoders by type, not by session. Serialize ownership changes only;
+    // never hold this lock while feeding either decoder or closing a socket.
+    private val screenLock = Any()
+    private val screenOwners = ConcurrentHashMap<Int, Closeable>()
+
+    private fun releaseScreen(key: StreamKey, expected: Closeable? = null): Closeable? = synchronized(screenLock) {
+        val current = streams[key]
+        if (expected != null && (current !== expected || screenOwners[key.type] !== expected)) {
+            return@synchronized null
+        }
+        val removed = streams.remove(key)
+        val owner = screenOwners[key.type]
+        if (owner == null || owner === removed) {
+            screenOwners.remove(key.type)
+            sink.onVideoRecoveryHandler(key.type, null)
+            sink.onScreenStreamActive(key.type, false)
+        }
+        removed
+    }
     private val audioMeta = ConcurrentHashMap<Int, AudioMeta>()
     private val pendingMicrophone = ConcurrentHashMap<StreamKey, MicrophoneConfig>()
     private val startedMicrophone = ConcurrentHashMap.newKeySet<StreamKey>()
@@ -62,6 +90,10 @@ class CarPlayMediaEngine(
     private val pendingIapTunnels = ConcurrentHashMap<AirPlaySession, PendingIapTunnel>()
     @Volatile private var iapTunnelHandler: ((BlockingDuplexByteStream) -> Boolean)? = null
     private val videoSettingsChannels = ConcurrentHashMap<AirPlaySession, VideoSettingsChannel>()
+    private val ultraTunnels = HashMap<AirPlaySession, MutableList<UltraDuplexTunnel>>()
+    // DataStream streamIDs: iAP tunnel uses 1, video settings 2, video remote control 3..;
+    // the Ultra theme channels start high so they cannot collide with those.
+    private val nextUltraStreamId = AtomicLong(100L)
     @Volatile private var nextRemoteControlStreamId = FIRST_REMOTE_CONTROL_STREAM_ID
 
     override fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {
@@ -73,33 +105,82 @@ class CarPlayMediaEngine(
         val streamKey = StreamKey(session, type)
         Log.i(TAG, "airplay screen key connectionID=${unsignedPlistDecimal(stream["streamConnectionID"])}")
         val screen = ScreenStream(key)
-        // The no-display-UUID forceKeyFrame command targets the primary screen.
-        // Do not accidentally restart the main screen when the alternate decoder loses sync.
-        if (type == STREAM_TYPE_MAIN_SCREEN) {
-            sink.onVideoRecoveryHandler(type) {
-                session.sendCommand(mainScreenKeyFrameCommand())
+        fun ownsScreen() = screenOwners[type] === screen
+        // Bind acknowledgements to this screen, not a mutable listener shared by all type-111 streams.
+        val onClusterRendered: (Long) -> Unit = { senderPtsUs ->
+            if (senderPtsUs > 0L && !session.isClosed && session.ultraThemeDriven && ownsScreen()) {
+                ultra?.onClusterVideoFrame(session, senderPtsUs)
             }
         }
+        var clusterShowUiSent = false
+        var clusterShowUiAttempts = 0
         val port = screen.listen(
             object : ScreenStream.Listener {
-                override fun onCodec(codec: VideoCodec) = sink.onVideoCodec(type, codec)
-                override fun onConfig(codecData: ByteArray) = sink.onVideoConfig(type, codecData)
-                override fun onFrame(naluBytes: ByteArray) = sink.onVideoFrame(type, naluBytes)
+                override fun onViewArea(area: ScreenViewArea?) {
+                    if (!ownsScreen()) return
+                    if (type == STREAM_TYPE_MAIN_SCREEN) session.mainViewArea = area
+                    if (type == STREAM_TYPE_ALT_SCREEN) session.clusterViewArea = area
+                    session.logDebug("screen geometry type=$type ${area ?: "viewArea=unknown"}")
+                }
+                override fun onCodec(codec: VideoCodec) {
+                    if (ownsScreen()) sink.onVideoCodec(type, codec)
+                }
+                override fun onConfig(codecData: ByteArray) {
+                    if (ownsScreen()) sink.onVideoConfig(type, codecData)
+                }
+                override fun onFrame(naluBytes: ByteArray, senderPtsUs: Long) {
+                    if (!ownsScreen()) return
+                    if (session.ordinaryMain) session.recordScreenInput(type)
+                    // Never publish a blank/legacy 111 in place of an explicitly requested Ultra
+                    // cluster. Leave the factory cluster alone until SETUP negotiated uiSync.
+                    if (type == STREAM_TYPE_ALT_SCREEN && session.ultraRequested && !session.ultraThemeDriven) return
+                    if (type == STREAM_TYPE_ALT_SCREEN && ultra != null && session.ultraThemeDriven && senderPtsUs > 0L) {
+                        sink.onVideoFrame(type, naluBytes, senderPtsUs, onClusterRendered)
+                    } else {
+                        sink.onVideoFrame(type, naluBytes)
+                    }
+                    // Legacy alt-screen fallback: the 111 stream alone is a blank canvas, so the
+                    // head unit picks the cluster scene with showUI {uuid, url} once frames flow.
+                    // With the native Ultra theme the iPhone drives the cluster itself (uiSync),
+                    // so showUI must not switch it back to a map scene.
+                    if (type == STREAM_TYPE_ALT_SCREEN && !session.ultraRequested && !session.ultraThemeDriven &&
+                        !clusterShowUiSent && clusterShowUiAttempts < 300
+                    ) {
+                        clusterShowUiAttempts++
+                        if (session.sendCommand(clusterShowUiCommand(session.clusterDisplayUuid))) {
+                            clusterShowUiSent = true
+                            Log.i(TAG, "airplay cluster showUI sent uuid=${session.clusterDisplayUuid}")
+                        }
+                    }
+                }
                 override fun onClosed(cause: Throwable?) {
                     Log.w(
                         TAG,
                         "screen stream ended type=$type reason=${cause?.message ?: "peer EOF"}",
                     )
-                    if (streams.remove(streamKey, screen)) {
-                        sink.onVideoRecoveryHandler(type, null)
-                        sink.onScreenStreamActive(type, false)
-                    }
-                    session.close()
+                    if (releaseScreen(streamKey, screen) != null) session.close()
                 }
             },
         )
-        streams.put(streamKey, screen)?.close()
-        sink.onScreenStreamActive(type, true)
+        val previous = synchronized(screenLock) {
+            if (session.isClosed) {
+                screen.close()
+                return null
+            }
+            val old = screenOwners.put(type, screen)
+            streams[streamKey] = screen
+            if (old != null) sink.onScreenStreamActive(type, false)
+            if (session.ordinaryMain) session.recordScreenInput(type, 0L)
+            if (type == STREAM_TYPE_ALT_SCREEN) session.clusterViewArea = null
+            if (type == STREAM_TYPE_MAIN_SCREEN) {
+                session.mainViewArea = null
+                // Only the main decoder can use the no-UUID keyframe command.
+                sink.onVideoRecoveryHandler(type) { session.sendCommand(mainScreenKeyFrameCommand()) }
+            }
+            sink.onScreenStreamActive(type, true)
+            old
+        }
+        previous?.close()
         return port
     }
 
@@ -188,6 +269,20 @@ class CarPlayMediaEngine(
     override fun onDataStream(session: AirPlaySession, stream: Map<String, Any?>): Map<String, Any?>? {
         val uuid = (stream["clientTypeUUID"] as? String)?.uppercase() ?: return null
         if (session.videoInCar) videoDataStream(session, uuid, stream)?.let { return it }
+        if (ultra != null && uuid == UltraUiSync.DATASTREAM_UUID && session.themeUiSyncOn) {
+            return openUltraTunnel(session, stream, uiSync = true)
+        }
+        if (ultra != null &&
+            (uuid == UltraVehicleState.DATASTREAM_UUID || uuid == UltraVehicleState.HIGH_PRIORITY_DATASTREAM_UUID) &&
+            session.themeVehicleStateOn
+        ) {
+            val lane = if (uuid == UltraVehicleState.HIGH_PRIORITY_DATASTREAM_UUID) {
+                UltraVehicleState.LANE_HIGH
+            } else {
+                UltraVehicleState.LANE_NORMAL
+            }
+            return openUltraTunnel(session, stream, uiSync = false, lane = lane)
+        }
         if (uuid != IAP_DATASTREAM_UUID) return null
         val shared = session.sharedSecret ?: return null
         val seed = unsignedPlistDecimal(stream["seed"]) ?: return null
@@ -282,6 +377,78 @@ class CarPlayMediaEngine(
             }
     }
 
+    /** CarPlay Ultra theme DataStream: encrypted full-duplex tunnel for uiSync / vehicle state. */
+    private fun openUltraTunnel(
+        session: AirPlaySession,
+        stream: Map<String, Any?>,
+        uiSync: Boolean,
+        lane: String = UltraVehicleState.LANE_NORMAL,
+    ): Map<String, Any?>? {
+        val runtime = ultra ?: return null
+        val shared = session.sharedSecret ?: return null
+        val seed = unsignedPlistDecimal(stream["seed"])
+            ?: unsignedPlistDecimal(stream["streamConnectionID"])
+            ?: return null
+        fun key(label: String) = AirPlayCrypto.hkdfSha512(
+            shared,
+            "DataStream-Salt$seed".toByteArray(Charsets.US_ASCII),
+            label.toByteArray(Charsets.US_ASCII),
+            32,
+        )
+        val bind = if (session.isWireless) {
+            InetAddress.getByName("::")
+        } else {
+            session.localAddress ?: when (session.remoteAddress) {
+                is Inet6Address -> InetAddress.getByName("::")
+                is Inet4Address -> InetAddress.getByName("0.0.0.0")
+                else -> InetAddress.getByName("0.0.0.0")
+            }
+        }
+        val channel = if (uiSync) null else lane
+        lateinit var tunnel: UltraDuplexTunnel
+        tunnel = UltraDuplexTunnel(
+            readKey = key(DATASTREAM_OUTPUT_KEY),
+            writeKey = key(DATASTREAM_INPUT_KEY),
+            bindAddress = bind,
+            onMessage = { message ->
+                for (answer in runtime.receiveChannel(channel, tunnel, message)) tunnel.send(answer)
+            },
+            onConnectionChanged = { connected ->
+                runtime.channelConnection(channel, tunnel, if (connected) tunnel::send else null)
+            },
+            log = { message -> session.logDebug(message) },
+        )
+        val port = tunnel.listen()
+        synchronized(ultraTunnels) {
+            if (session.isClosed) {
+                tunnel.close()
+                return null
+            }
+            ultraTunnels.getOrPut(session) { arrayListOf() }.add(tunnel)
+            runtime.bindChannel(session, channel, tunnel) { message -> tunnel.send(message) }
+        }
+        val streamId = nextUltraStreamId.getAndIncrement()
+        session.logDebug(
+            "airplay ultra ${if (uiSync) "uiSync" else "vehicleState($lane)"} stream listening " +
+                "port=$port streamID=$streamId",
+        )
+        return linkedMapOf<String, Any?>(
+            "type" to STREAM_TYPE_DATA,
+            "streamID" to streamId,
+            "dataPort" to port,
+        ).apply {
+            stream["streamConnectionID"]?.let { connectionId ->
+                this["streamConnectionID"] = unsignedPlistInteger(connectionId)
+            }
+        }
+    }
+
+    override fun vehicleStateInfo(): Map<String, Any?>? = ultra?.vehicleStateInfo()
+
+    override fun onNowPlaying(session: AirPlaySession, state: com.hpplay.iap2.message.Iap2NowPlayingState?, artwork: ByteArray?) {
+        ultra?.onNowPlaying(session, state, artwork)
+    }
+
     override fun onSetupResponseSent(session: AirPlaySession) {
         pendingMicrophone.forEach { (key, config) ->
             if (key.session === session && startedMicrophone.add(key)) {
@@ -303,6 +470,7 @@ class CarPlayMediaEngine(
     }
 
     override fun onFeedback(session: AirPlaySession): Map<String, Any?>? {
+        ultra?.onFeedback(session)
         val active = audioMeta.values.toList()
         if (active.isEmpty()) return null
         val streams = active.map { meta ->
@@ -332,30 +500,35 @@ class CarPlayMediaEngine(
     }
 
     override fun onTeardown(session: AirPlaySession, type: Int) {
+        if (isScreenStreamType(type)) {
+            releaseScreen(StreamKey(session, type))?.close()
+            return
+        }
         if (type == STREAM_TYPE_DATA) clearPendingIapTunnel(session)
         stopMicrophone(StreamKey(session, type))
         audioMeta.remove(type)
         audioCaptures.remove(type)?.close()
         sink.onAudioStopped(type)
         streams.remove(StreamKey(session, type))?.close()
-        if (isScreenStreamType(type)) {
-            sink.onVideoRecoveryHandler(type, null)
-            sink.onScreenStreamActive(type, false)
-        }
     }
 
     override fun onSessionClosed(session: AirPlaySession) {
         clearPendingIapTunnel(session)
         videoSettingsChannels.remove(session)?.close()
+        val closedUltra = synchronized(ultraTunnels) {
+            ultra?.releaseChannels(session)
+            ultraTunnels.remove(session)
+        }
+        if (!closedUltra.isNullOrEmpty()) {
+            closedUltra.forEach { it.close() }
+            session.logDebug("airplay ultra tunnels closed (${closedUltra.size})")
+        }
         pendingMicrophone.keys.filter { it.session === session }.forEach(::stopMicrophone)
-        val sessionStreams = streams.keys.filter { it.session === session }
-        sessionStreams
-            .filter { isScreenStreamType(it.type) }
-            .forEach {
-                sink.onVideoRecoveryHandler(it.type, null)
-                sink.onScreenStreamActive(it.type, false)
-            }
-        sessionStreams.forEach { streams.remove(it)?.close() }
+        val sessionStreams = synchronized(screenLock) { streams.keys.filter { it.session === session } }
+        sessionStreams.forEach {
+            val stream = if (isScreenStreamType(it.type)) releaseScreen(it) else streams.remove(it)
+            stream?.close()
+        }
         sessionStreams.filter { it.type in STREAM_TYPE_MAIN_AUDIO..STREAM_TYPE_MAIN_HIGH_AUDIO }
             .forEach { sink.onAudioStopped(it.type) }
         audioMeta.clear()
@@ -516,3 +689,15 @@ internal fun unsignedPlistInteger(value: Any?): Any = when (value) {
 /** AirPlaySender carEndpoint_forceKeyFrame defaults to the primary stream with empty params. */
 internal fun mainScreenKeyFrameCommand(): Map<String, Any?> =
     linkedMapOf("type" to "forceKeyFrame", "params" to emptyMap<String, Any?>())
+
+/** showUI selects the scene shown on the instrument cluster display (type 111). */
+internal fun clusterShowUiCommand(
+    uuid: String = AirPlayInfoPlist.ALT_UUID,
+    url: String = "maps:/car/instrumentcluster",
+): Map<String, Any?> = linkedMapOf(
+    "type" to "showUI",
+    "params" to linkedMapOf(
+        "uuid" to uuid,
+        "url" to url,
+    ),
+)

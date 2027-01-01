@@ -2,6 +2,7 @@ package com.hpplay.transport
 
 import com.hpplay.NANOS_PER_MILLISECOND
 import com.hpplay.iap2.message.Iap2CarPlayMessages
+import com.hpplay.iap2.message.Iap2ClusterAsset
 import com.hpplay.iap2.message.Iap2ControlMessages
 import com.hpplay.iap2.message.Iap2HidMessages
 import com.hpplay.iap2.session.Iap2Session
@@ -205,6 +206,9 @@ class Iap2WiredControlClient(
                 deviceIdentifier = endpoint.deviceIdentifier,
                 publicKey = endpoint.publicKey,
                 sourceVersion = endpoint.sourceVersion,
+                sdkVersion = endpoint.sdkVersion,
+                clusterAsset = endpoint.clusterAsset,
+                mutualAuth = endpoint.mutualAuth,
             )
 
         fun carPlayAvailabilitySummary(payload: ByteArray): String {
@@ -245,6 +249,9 @@ class Iap2WiredCarPlayEndpoint(
     val publicKey: String,
     val sourceVersion: String,
     val deviceIdentifier: String? = null,
+    val sdkVersion: String? = null,
+    val clusterAsset: Iap2ClusterAsset? = null,
+    val mutualAuth: Boolean? = null,
 ) {
     /** A stable copy so a caller cannot mutate a validated endpoint before it is encoded. */
     val ipv6Addresses: List<String> = ipv6Addresses.toList()
