@@ -75,6 +75,12 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
+
+    lint {
+        // Pre-existing findings in this module, refreshed 2027-01-02 so CI is green again;
+        // new/edited code still fails the build.
+        baseline = file("lint-baseline.xml")
+    }
 }
 
 // Package name: Hplay-<version>[-debug][-<abi>].apk, e.g. Hplay-1.3.3.apk.

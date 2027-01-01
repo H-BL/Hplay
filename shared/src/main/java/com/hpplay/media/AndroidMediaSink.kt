@@ -1556,7 +1556,7 @@ private class CarPlayAudioFocus(context: Context) {
             pausedByFocus = false
             request.also { request = null }
         }
-        if (pending != null) {
+        if (pending != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             runCatching { manager.abandonAudioFocusRequest(pending) }
                 .onFailure {
                     Log.w(AUDIO_LOG_TAG, "abandonAudioFocus failed: ${it.javaClass.simpleName}")

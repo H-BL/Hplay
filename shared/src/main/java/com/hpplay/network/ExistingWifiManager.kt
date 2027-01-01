@@ -168,6 +168,9 @@ class ExistingWifiManager(
      *   on the phone, where the user sees "the phone never connected" instead of an actionable
      *   "enter the Wi-Fi password" message.
      */
+    // configuredNetworks needs ACCESS_FINE_LOCATION on some builds; the call is wrapped in
+    // runCatching below, so a SecurityException falls through to the manual passphrase.
+    @SuppressLint("MissingPermission")
     private fun resolvePassphrase(ssid: String): String {
         runCatching {
             if (RootShell.isAvailable()) {

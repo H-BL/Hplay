@@ -1,5 +1,6 @@
 package com.hpplay.network
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.util.Log
@@ -19,6 +20,9 @@ object LocalBluetoothAddress {
     fun peek(): String? = cache.get()
 
     /** 12 位小写 hex，例如 "50c3a22608e2"；完全拿不到时返回 null。 */
+    // adapter.address requires LOCAL_MAC_ADDRESS (system-only) and only ever returns a placeholder
+    // for ordinary apps; the real MAC comes from the loopback root channel in readFromSystem().
+    @SuppressLint("MissingPermission")
     fun hex(context: Context, adapter: BluetoothAdapter?): String? {
         cache.get()?.let { return it }
         val fromRoot = readFromSystem()
