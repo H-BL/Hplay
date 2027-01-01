@@ -1,9 +1,11 @@
 package com.hpplay.cluster
 
 import java.io.IOException
+import java.net.BindException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -48,7 +50,10 @@ class ClusterFrameSender @JvmOverloads constructor(
         val socket = ServerSocket()
         try {
             socket.reuseAddress = true
-            socket.bind(InetSocketAddress("0.0.0.0", port))
+            bindWithRetry(socket)
+            // Bounded accept() so close() can always release the port promptly on Linux/Android,
+            // where a listener whose accept() is still blocked keeps the port bound.
+            socket.soTimeout = ACCEPT_TIMEOUT_MS
         } catch (e: IOException) {
             socket.close()
             throw e
@@ -80,10 +85,32 @@ class ClusterFrameSender @JvmOverloads constructor(
         return true
     }
 
+    /**
+     * Bind the listener, tolerating a port that the previous sender closed only moments ago.
+     *
+     * On Linux/Android a listening socket whose accept() is still blocked keeps the address bound
+     * after close(), so an immediate re-bind of the same port fails with EADDRINUSE. Retrying for a
+     * short bounded window makes restart-on-the-same-port (10014 / 10020) reliable on both platforms.
+     */
+    private fun bindWithRetry(socket: ServerSocket) {
+        val deadline = System.currentTimeMillis() + BIND_RETRY_WINDOW_MS
+        while (true) {
+            try {
+                socket.bind(InetSocketAddress("0.0.0.0", port))
+                return
+            } catch (e: BindException) {
+                if (System.currentTimeMillis() >= deadline) throw e
+                runCatching { Thread.sleep(BIND_RETRY_MS.toLong()) }
+            }
+        }
+    }
+
     private fun acceptLoop(listener: ServerSocket) {
         while (running.get()) {
             val next = try {
                 listener.accept()
+            } catch (_: SocketTimeoutException) {
+                continue
             } catch (_: IOException) {
                 if (!running.get()) break
                 continue
@@ -152,6 +179,9 @@ class ClusterFrameSender @JvmOverloads constructor(
         if (!running.compareAndSet(true, false)) return
         runCatching { server?.close() }
         server = null
+        // Let the accept thread notice the closed listener so the port is really released;
+        // bounded so a teardown never waits on the accept()/write() syscalls indefinitely.
+        runCatching { acceptThread?.join(ACCEPT_JOIN_MS) }
         runCatching { client.getAndSet(null)?.close() }
         latest.set(null)
         wake.release()
@@ -172,6 +202,10 @@ class ClusterFrameSender @JvmOverloads constructor(
             'M'.code.toByte(), 'A'.code.toByte(), 'P'.code.toByte(), '!'.code.toByte(),
         )
         private const val SEND_BUFFER_BYTES = 1 shl 20
+        private const val ACCEPT_TIMEOUT_MS = 200
+        private const val ACCEPT_JOIN_MS = 400L
+        private const val BIND_RETRY_MS = 50
+        private const val BIND_RETRY_WINDOW_MS = 2000L
 
         private fun putIntLe(dst: ByteArray, offset: Int, value: Int) {
             dst[offset] = value.toByte()
