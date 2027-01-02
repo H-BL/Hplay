@@ -35,8 +35,9 @@ class ClusterHudOverlayPolicyTest {
     @Test fun gaugesIgnoreLocalPageMetricsButUpdateVisiblePowerAndEnergy() {
         val idle = complete.copy(adasTargetType = 2, tireKpa = listOf(210, 220, 220, 220), tripKm = 18.4)
         assertTrue(ClusterHudOverlayPolicy.sameGauges(complete, idle))
+        assertTrue(ClusterHudOverlayPolicy.sameGauges(idle, idle.copy(odoKm = 4567L, clockText = "19:38")))
         for (next in listOf(idle.copy(powerKw = 0), idle.copy(powerPct = -6), idle.copy(fuelBars = 10),
-            idle.copy(odoKm = 4567), idle.copy(gear = "R"), idle.copy(clockText = "19:38"),
+            idle.copy(gear = "R"),
             idle.copy(speedKmh = 109), idle.copy(lampWord1 = 4))) {
             assertFalse(ClusterHudOverlayPolicy.sameGauges(idle, next))
         }

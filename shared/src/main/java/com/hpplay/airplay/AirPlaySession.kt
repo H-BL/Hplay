@@ -16,6 +16,7 @@ import java.math.BigInteger
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -719,6 +720,11 @@ class AirPlaySession(
             )
         }
         response["enabledFeatures"] = features
+        debugLog(
+            "airplay SETUP tx local=${localAddress?.hostAddress} timing=${response["timingPort"]} " +
+                "event=${response["eventPort"]} keepAlive=${response["keepAlivePort"]} " +
+                "peerTiming=$peerTimingPort bind=${bindAddress().hostAddress} features=${features.joinToString(",")}",
+        )
         return RtspMessage.Response(
             headers = mapOf("Content-Type" to PLIST_CONTENT_TYPE),
             body = BplistCodec.encode(response),
@@ -860,10 +866,20 @@ class AirPlaySession(
         return port
     }
 
+    /**
+     * 与会话控制连接同族的监听地址。手机走 NCM 的 IPv4（192.168.43.x），UDP 上绑定 `::` 在部分
+     * Android 9 HAL 上只会收到 IPv4-mapped 之前就被丢弃，心跳/时间同步会静默失败。
+     * 与 CarPlayMediaEngine 一致：本地是 IPv4 就绑 0.0.0.0，否则绑 `::`。
+     */
+    private fun bindAddress(): InetAddress = when (localAddress) {
+        is Inet4Address -> InetAddress.getByName("0.0.0.0")
+        else -> InetAddress.getByName("::")
+    }
+
     private fun openKeepAlive(): Int {
         val socket = DatagramSocket(null)
         socket.reuseAddress = true
-        socket.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
+        socket.bind(InetSocketAddress(bindAddress(), 0))
         keepAliveSocket = socket
         keepAliveThread = Thread({ runKeepAlive(socket) }, "airplay-keepalive").apply {
             isDaemon = true
@@ -888,7 +904,7 @@ class AirPlaySession(
     }
 
     private fun openEvent(): Int {
-        val server = ServerSocket(0, 50, InetAddress.getByName("::"))
+        val server = ServerSocket(0, 50, bindAddress())
         eventServer = server
         spawnEvent("airplay-event-accept") { acceptEvent(server) }
         return server.localPort

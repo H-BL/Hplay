@@ -17,19 +17,45 @@ data class ClusterHudOverlayContent(
 
 object ClusterHudOverlayPolicy {
     /** 与原画模式的车速、挡位、灯语和告警一一对应。其他车况只发给手机，不重绘本地纹理。 */
-    internal fun sameSafety(a: ClusterTelemetrySnapshot, b: ClusterTelemetrySnapshot): Boolean =
-        a === b || (a.speedKmh == b.speedKmh && a.gear == b.gear &&
-            a.lampWord1 == b.lampWord1 && a.lampWord2 == b.lampWord2 && a.hazardsOn == b.hazardsOn &&
-            a.charging == b.charging && a.brakeWarningOn == b.brakeWarningOn &&
-            a.hdcState == b.hdcState && a.autoHighBeamOn == b.autoHighBeamOn && a.alerts == b.alerts)
+    internal fun sameSafety(
+        a: ClusterTelemetrySnapshot,
+        b: ClusterTelemetrySnapshot,
+    ): Boolean {
+        if (a === b) return true
 
-    /** 主题车况不依赖胎压趋势、空调或 ADAS 目标；缓存不干预独立的 vehicleState 通道。 */
-    internal fun sameGauges(a: ClusterTelemetrySnapshot, b: ClusterTelemetrySnapshot): Boolean =
-        a === b || (sameSafety(a, b) && a.powerKw == b.powerKw && a.powerPct == b.powerPct &&
-            a.driveMode == b.driveMode && a.powertrain == b.powertrain && a.hybridMode == b.hybridMode &&
-            a.rangeKm == b.rangeKm && a.evRangeKm == b.evRangeKm && a.fuelRangeKm == b.fuelRangeKm &&
-            a.fuelBars == b.fuelBars && a.fuelIndicator == b.fuelIndicator && a.socPercent == b.socPercent &&
-            a.odoKm == b.odoKm && a.clockText == b.clockText)
+        return a.speedKmh == b.speedKmh &&
+            a.gear == b.gear &&
+            a.lampWord1 == b.lampWord1 &&
+            a.lampWord2 == b.lampWord2 &&
+            a.leftTurnOn == b.leftTurnOn &&
+            a.rightTurnOn == b.rightTurnOn &&
+            a.rearFogOn == b.rearFogOn &&
+            a.charging == b.charging &&
+            a.brakeRedActive == b.brakeRedActive &&
+            a.brakeYellowActive == b.brakeYellowActive &&
+            a.hdcState == b.hdcState &&
+            a.autoHighBeamMode == b.autoHighBeamMode &&
+            a.alerts == b.alerts
+    }
+
+    internal fun sameGauges(
+        a: ClusterTelemetrySnapshot,
+        b: ClusterTelemetrySnapshot,
+    ): Boolean {
+        if (a === b) return true
+
+        return sameSafety(a, b) &&
+            a.powerKw == b.powerKw &&
+            a.powerPct == b.powerPct &&
+            a.driveMode == b.driveMode &&
+            a.powertrain == b.powertrain &&
+            a.hybridMode == b.hybridMode &&
+            a.evRangeKm == b.evRangeKm &&
+            a.fuelRangeKm == b.fuelRangeKm &&
+            a.fuelBars == b.fuelBars &&
+            a.fuelIndicator == b.fuelIndicator &&
+            a.socPercent == b.socPercent
+    }
 
     fun content(mode: ClusterProjectionMode, snapshot: ClusterTelemetrySnapshot): ClusterHudOverlayContent {
         val alerts = when (mode) {

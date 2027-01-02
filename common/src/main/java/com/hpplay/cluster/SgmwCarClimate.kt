@@ -83,28 +83,29 @@ internal class SgmwCarClimate(private val app: Context) : ServiceConnection, Aut
                     reason = "area"
                     return@runCatching null
                 }
+                // F510C 厂商 HAL 对可用值也返回非 AVAILABLE 的 status（实车统一 -123687216），
+                // 只按值能否按类型解码判定，status 仅作记录，避免丢掉有效温度等读数。
                 if (reading.status != CarPropertyValue.STATUS_AVAILABLE) {
                     reason = "status=${reading.status}"
-                    return@runCatching null
                 }
                 val cast = type.cast(reading.value)
                 if (cast == null) {
-                    reason = "cast"
+                    if (reading.value != null) reason = "cast"
                     return@runCatching null
                 }
                 cast
             }.getOrNull()
             val eventValue = feed.value(key)
-            val event = eventValue?.takeIf { it.propertyId == key.id && it.areaId == key.area &&
-                it.status == CarPropertyValue.STATUS_AVAILABLE }
+            // 事件同样带厂商非标准 status，这里只校验属性与区域，值仍要能按类型解码。
+            val event = eventValue?.takeIf { it.propertyId == key.id && it.areaId == key.area }
             val value = polled ?: runCatching { event?.value?.let { type.cast(it) } }.getOrNull()
             diagnostics.append(' ').append(key.name).append('=').append(
                 when {
-                    polled != null -> "poll"
+                    polled != null -> if (reason.startsWith("status")) "poll/$reason" else "poll"
                     value != null -> "event"
                     eventValue != null -> "$reason/eventStatus=${eventValue.status}"
                     else -> "$reason/no-event"
-                })
+                }).append("/v=").append(value ?: "-")
             if (polled == null && value == null) {
                 val any = configs.firstOrNull { it.propertyId == key.id }
                 diagnostics.append(if (any == null) "(absent)" else "(type=${any.propertyType.simpleName},areas=${any.areaIds.toList()},access=${any.access},want=${type.simpleName}/${key.area})")
@@ -113,7 +114,8 @@ internal class SgmwCarClimate(private val app: Context) : ServiceConnection, Aut
         }
         val ac = read(SgmwProperty.AC, Boolean::class.javaObjectType)
         val raw = read(SgmwProperty.TEMPERATURE, Int::class.javaObjectType)
-        val fanGear = read(SgmwProperty.FAN_GEAR, Int::class.javaObjectType)
+        val fanGear = read(SgmwProperty.FAN_SPEED, Int::class.javaObjectType)
+            ?: read(SgmwProperty.FAN_RPM, Int::class.javaObjectType)
         val rear = read(SgmwProperty.REAR_DEFROST, Boolean::class.javaObjectType)
         // MAX A/C 与 MAX 除霜在车端可能是布尔/整数/浮点/长整型属性，逐一尝试。
         fun switch(key: SgmwProperty): Boolean? =
@@ -121,7 +123,9 @@ internal class SgmwCarClimate(private val app: Context) : ServiceConnection, Aut
                 ?: read(key, Int::class.javaObjectType)?.let { it != 0 }
                 ?: read(key, java.lang.Float::class.javaObjectType)?.let { it != 0f }
         val maxDefrost = switch(SgmwProperty.MAX_DEFROST)
-        val auto = if (granted(VENDOR_PERMISSION)) read(SgmwProperty.AUTO, Int::class.javaObjectType) else null
+        // AUTO 的「状态」与「请求」是两个属性：0x1520050A(area 117, BOOLEAN) 是实际开关状态，
+        // 0x21405235(area 0, INT) 只是开启请求通道。读状态不再走请求通道。
+        val autoState = switch(SgmwProperty.AUTO_STATE)
         // 座椅加热/通风：先记录原值用于解码，确认编码后再接入读写。
         val seatRaw = read(SgmwProperty.SEAT_STATE, Array<Int>::class.java)
         if (seatRaw != null && lastSeatRaw?.contentEquals(seatRaw) != true) {
@@ -147,7 +151,7 @@ internal class SgmwCarClimate(private val app: Context) : ServiceConnection, Aut
             rearDefrostOn = rear, rearDefrostWritable = SgmwProperty.REAR_DEFROST in writable,
             // F510C HAL 里这两个属性固定 access=0x3（dumpsys 实测），类型匹配失败也按可写处理。
             maxDefrostOn = maxDefrost, maxDefrostWritable = true,
-            autoClimateOn = SgmwClimate.autoStatus(auto), autoEnableSupported = SgmwProperty.AUTO in writable,
+            autoClimateOn = autoState, autoEnableSupported = SgmwProperty.AUTO in writable,
         )
     }
 
@@ -224,12 +228,14 @@ internal class SgmwCarClimate(private val app: Context) : ServiceConnection, Aut
     fun parkingFrame(): F510ParkingGuard.Frame? {
         if (!connected || !car.isConnected || !f510c || !granted("android.car.permission.CAR_INFO")) return null
         val manager = car.getCarManager(Car.PROPERTY_SERVICE) as? CarPropertyManager ?: return null
+        // F510C 厂商 HAL 对有效值也返回非标准 status，这里只校验属性/区域/时间戳，status 仅诊断。
         fun read(id: Int) = manager.getProperty<Any>(id, 0)?.takeIf {
-            it.propertyId == id && it.areaId == 0 && it.status == CarPropertyValue.STATUS_AVAILABLE && it.timestamp > 0L
+            it.propertyId == id && it.areaId == 0 && it.timestamp > 0L
         }
         val gear = read(0x21405021) ?: return null
         val speed = read(0x21405019) ?: return null
         val pulse = read(0x21415128) ?: return null
+        // 0x21415128(CAN_SIGNAL_LOST_STATE) 实测是数组（Integer[]/int[]），不是标量。
         if (!connected || !car.isConnected || !F510ParkingGuard.busHealthy(pulse.value)) return null
         return F510ParkingGuard.Frame(speed.value as? Int ?: return null, gear.value as? Int ?: return null,
             speed.timestamp / 1_000_000L, gear.timestamp / 1_000_000L, pulse.timestamp / 1_000_000L)
@@ -422,8 +428,12 @@ internal class SgmwCarClimate(private val app: Context) : ServiceConnection, Aut
 /** F510CV2 的属性编号不同于编译 SDK 中的通用 VehiclePropertyIds。 */
 internal enum class SgmwProperty(val id: Int, val area: Int) {
     AC(622874660, 1), TEMPERATURE(624971797, 1), REAR_DEFROST(589320229, 2), AUTO(557863477, 0),
-    // 名为 RPM，实测值跟风量档位一致（关=0、1 档=1、3 档=3）；正牌 HVAC_FAN_SPEED(0x15400500) 从未上报。
-    FAN_GEAR(624971798, 1),
+    // 风量档位：只用正牌 HVAC_FAN_SPEED(0x15400500, areaId 117)，实车实测 3 档 = 3。
+    // 0x25405016 名为 RPM、实测常为 0，仅作兜底，不能作为档位来源。
+    FAN_SPEED(356517120, 117),
+    FAN_RPM(624971798, 1),
+    // AUTO 实际开关状态（0x1520050A, areaId 117, 实测 true）；上面 AUTO 只是开启请求通道。
+    AUTO_STATE(354419978, 117),
     // 车端配置实测：type=Boolean、areaIds=[117]（dumpsys 打印的 "75" 是十六进制 0x75）。
     MAX_DEFROST(354419975, 117),
     // 座椅加热/通风状态（CAR_SEAT_VT_HT_STATE），编码待解码。

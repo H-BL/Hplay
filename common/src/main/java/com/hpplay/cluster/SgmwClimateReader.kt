@@ -42,9 +42,12 @@ internal class SgmwClimateReader(
         val originalParking: Boolean = false,
         /** 车辆数据实时有效。空调可在行驶中调节；照明与提示偏好仍要求驻车。 */
         val live: Boolean = false,
+        /** 空调控制通道本身的可用性：IHvac 可读且有新鲜回读。写入不再依赖仪表帧。 */
+        val control: Boolean = false,
     ) {
         fun current(nowMs: Long) = state.takeIf { nowMs - timeMs in 0L until 2_000L }
-        fun writable(nowMs: Long) = live && nowMs - timeMs in 0L until 1_500L
+        // 空调写只要求「有新鲜的原车回读 + 控制通道活着」，仪表帧冻结（vehicleFresh=false）不再拦写。
+        fun writable(nowMs: Long) = control && nowMs - timeMs in 0L until 1_500L
         fun allows(command: HvacCommand, nowMs: Long) = writable(nowMs) &&
             (command !is HvacCommand.Property || state.supports(command))
         fun allowsCabin(command: CabinCommand, nowMs: Long) = when (command) {
@@ -278,15 +281,17 @@ internal class SgmwClimateReader(
                 } else runCatching { hub.readF510cState() }.getOrDefault(F510cGate(false, false))
                 val parked = gate.parked
                 val live = gate.live
+                // 空调控制可用性只看控制通道本身：有新鲜的原车回读即成立，与仪表帧新鲜度解耦。
+                val control = value != null && binder.isBinderAlive
                 val source = if (frame != null) "OEM" else if (parked || live) "Hub" else "unavailable"
-                val diagnostic = "$source live=$live parked=$parked climate=${value != null} settings=${cabin.settings.size}"
+                val diagnostic = "$source live=$live parked=$parked control=$control climate=${value != null} settings=${cabin.settings.size}"
                 if (lastSource != diagnostic) {
                     lastSource = diagnostic
                     Log.i(TAG, "[hvac] guard=$diagnostic")
                 }
                 synchronized(this) {
                     if (link !== this || generation != epoch) return@synchronized
-                    val next = value?.let { Sample(started, it, parked, cabin, original, live) }?.takeIf { it.current(SystemClock.elapsedRealtime()) != null }
+                    val next = value?.let { Sample(started, it, parked, cabin, original, live, control) }?.takeIf { it.current(SystemClock.elapsedRealtime()) != null }
                     if ((sample == null) != (next == null) || sample?.state?.compressorWritable != next?.state?.compressorWritable) {
                         Log.i(TAG, "[hvac] OEM read available=${next != null} acWritable=${next?.state?.compressorWritable == true}")
                     }

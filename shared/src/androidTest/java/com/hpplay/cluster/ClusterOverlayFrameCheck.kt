@@ -16,6 +16,109 @@ object ClusterOverlayFrameCheck {
     private const val W = 1280
     private const val H = 480
 
+    private fun litLampCount(
+        s: ClusterTelemetrySnapshot,
+    ): Int {
+        var count = 0
+
+        if (s.leftTurnOn == true) count++
+        if (s.rightTurnOn == true) count++
+        if (s.lowBeamOn == true) count++
+        if (s.highBeamOn == true) count++
+        if (s.frontFogOn == true) count++
+        if (s.rearFogOn == true) count++
+
+        return count
+    }
+
+    private fun allowedUpperMapPixel(
+        x: Int,
+        y: Int,
+        lampCount: Int,
+    ): Boolean {
+        if (y !in 21 until 60) return false
+        if (lampCount <= 0) return false
+
+        for (i in 0 until lampCount) {
+            val left = 64 + i * 44
+
+            if (x in (left - 3) until (left + 37)) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private fun checkPhonePixels(
+        baseline: ByteArray,
+        result: ByteArray,
+        fullMap: Boolean,
+        snapshot: ClusterTelemetrySnapshot,
+        layoutName: String,
+    ) {
+        check(baseline.size == W * H * 4)
+        check(result.size == baseline.size)
+
+        val xStart = if (fullMap) 0 else 440
+        val xEnd = if (fullMap) W else 840
+
+        val yStart = if (fullMap) 0 else 80
+        val yEnd = if (fullMap) 343 else 400
+
+        val lamps = if (fullMap) {
+            litLampCount(snapshot)
+        } else {
+            0
+        }
+
+        val changedByLamp = IntArray(lamps)
+
+        for (y in yStart until yEnd) {
+            for (x in xStart until xEnd) {
+                val p = (y * W + x) * 4
+
+                val changed =
+                    result[p] != baseline[p] ||
+                        result[p + 1] != baseline[p + 1] ||
+                        result[p + 2] != baseline[p + 2] ||
+                        result[p + 3] != baseline[p + 3]
+
+                if (!changed) continue
+
+                if (
+                    fullMap &&
+                    allowedUpperMapPixel(x, y, lamps)
+                ) {
+                    for (i in 0 until lamps) {
+                        val left = 64 + i * 44
+
+                        if (
+                            x in (left - 3) until (left + 37)
+                        ) {
+                            changedByLamp[i]++
+                            break
+                        }
+                    }
+
+                    continue
+                }
+
+                error(
+                    "$layoutName 手机内容受到覆盖 x=$x y=$y"
+                )
+            }
+        }
+
+        if (fullMap) {
+            for (i in changedByLamp.indices) {
+                check(changedByLamp[i] > 0) {
+                    "$layoutName 第 $i 个点亮灯语没有输出"
+                }
+            }
+        }
+    }
+
     private class Frames : ClusterVideoPublisher {
         val queue = LinkedBlockingQueue<ByteArray>()
         override val localPort = 0
@@ -146,7 +249,11 @@ object ClusterOverlayFrameCheck {
                 if (!gauges) {
                     check(bottom == 0 && card == 0 && safety > 0) { "仅安全读数时不应有表盘或分页" }
                 } else if (id == UltraThemeCatalog.MAPS_MEDIA) {
-                    check(changes(rendered, 0, 60, W, 342) == 0) { "地图内容区被覆盖" }
+                    check(
+                        changes(rendered, 0, 60, W, 343) == 0
+                    ) {
+                        "MapsMedia y=60..342 地图内容区被覆盖"
+                    }
                     check(bottom in 1 until W * 137 / 2) { "读数缺失或整宽底板遮挡" }
                     if (index == 0) firstMap = rendered.contentHashCode()
                     else check(firstMap == rendered.contentHashCode()) { "切回地图有残留" }
@@ -173,6 +280,107 @@ object ClusterOverlayFrameCheck {
             }
             check(fingerprints.size == if (gauges) 6 else 1)
             check(redraws == 0) { "无关车况不应导致原画模式重绘" }
+
+            run {
+                val base = driving.copy(
+                    lampWord1 = null,
+                    carBodyWord = 0,
+                    brakeRedActive = false,
+                    brakeYellowActive = false,
+                    autoHighBeamMode = 0,
+                )
+
+                val left = base.copy(
+                    carBodyWord = 1 shl 8,
+                )
+
+                val right = base.copy(
+                    carBodyWord = 1 shl 9,
+                )
+
+                val rearFog = base.copy(
+                    carBodyWord = 1 shl 12,
+                )
+
+                check(
+                    !ClusterHudOverlayPolicy.sameSafety(
+                        base, left
+                    )
+                ) {
+                    "左转向灯回退字段未触发重绘"
+                }
+
+                check(
+                    !ClusterHudOverlayPolicy.sameSafety(
+                        base, right
+                    )
+                ) {
+                    "右转向灯回退字段未触发重绘"
+                }
+
+                check(
+                    !ClusterHudOverlayPolicy.sameSafety(
+                        base, rearFog
+                    )
+                ) {
+                    "后雾灯回退字段未触发重绘"
+                }
+
+                check(
+                    !ClusterHudOverlayPolicy.sameSafety(
+                        base.copy(brakeYellowActive = true),
+                        base.copy(brakeRedActive = true),
+                    )
+                ) {
+                    "制动告警颜色变化未触发重绘"
+                }
+
+                check(
+                    !ClusterHudOverlayPolicy.sameSafety(
+                        base.copy(autoHighBeamMode = 1),
+                        base.copy(autoHighBeamMode = 2),
+                    )
+                ) {
+                    "自动远光模式变化未触发重绘"
+                }
+
+                check(
+                    ClusterHudOverlayPolicy.sameGauges(
+                        base,
+                        base.copy(
+                            clockText = "23:59",
+                            odoKm = 999999L,
+                            tripKm = 123.4,
+                            tireKpa = listOf(
+                                230, 231, 232, 233
+                            ),
+                            adasTargetType = 3,
+                        ),
+                    )
+                ) {
+                    "无关字段仍然触发主题重绘"
+                }
+
+                check(
+                    !ClusterHudOverlayPolicy.sameGauges(
+                        base.copy(hybridMode = 1),
+                        base.copy(hybridMode = 3),
+                    )
+                ) {
+                    "EV 绿色与蓝色状态切换未触发重绘"
+                }
+
+                check(
+                    !ClusterHudOverlayPolicy.sameGauges(
+                        base.copy(powerKw = -24),
+                        base.copy(powerKw = 24),
+                    )
+                ) {
+                    "功率方向变化未触发重绘"
+                }
+
+                println("PASS: safety and gauge cache dependencies")
+            }
             // 模拟 111 在同一布局中连续切换中央内容，包含静止帧和切回原页。
             for (layout in UltraThemeCatalog.Layout.entries.filter { it.map == UltraThemeCatalog.dynamicCard }) {
                 scene.set(UltraThemeRuntime.Scene(layout.id, layout.defaultPalette))
@@ -205,31 +413,154 @@ object ClusterOverlayFrameCheck {
             report(ClusterTelemetrySnapshot())
             check(raw.contentEquals(frame())) { "车况清空后仍有旧纹理" }
             if (gauges && args.size >= 2) {
-                val panel = checkNotNull(android.graphics.BitmapFactory.decodeFile(File(args[1], "panel.png").path))
-                val map = checkNotNull(android.graphics.BitmapFactory.decodeFile(File(args[1], "map.png").path))
-                // 同一输入经过 OES 采样后再做逐字节对照，排除 PNG 解码及 GPU 取样舍入。
-                val panelBase = frame(panel)
-                val mapBase = frame(map)
-                report(driving.copy(doorsOpen = false))
-                for (layout in UltraThemeCatalog.Layout.entries) {
-                    scene.set(UltraThemeRuntime.Scene(layout.id, layout.defaultPalette))
-                    val full = layout.readouts != null
-                    val baseline = if (full) mapBase else panelBase
-                    val result = frame(if (full) map else panel)
-                    val x = if (full) 0 else 440
-                    val width = if (full) W else 400
-                    for (y in if (full) 0 until 342 else 80 until 400) {
-                        val start = (y * W + x) * 4
-                        for (p in start until start + width * 4) check(result[p] == baseline[p]) {
-                            "${layout.name} 手机内容受到覆盖 x=${p / 4 % W} y=$y"
+                val panel = checkNotNull(
+                    android.graphics.BitmapFactory.decodeFile(
+                        File(args[1], "panel.png").path
+                    )
+                )
+
+                val map = checkNotNull(
+                    android.graphics.BitmapFactory.decodeFile(
+                        File(args[1], "map.png").path
+                    )
+                )
+
+                try {
+                    val panelBase = frame(panel)
+                    val mapBase = frame(map)
+
+                    val cleanDriving = driving.copy(
+                        doorsOpen = false,
+                        openDoors = emptyList(),
+                        charging = false,
+                        brakeRedActive = false,
+                        brakeYellowActive = false,
+                        hdcState = 0,
+                        autoHighBeamMode = 0,
+                        lampWord2 = 0L,
+                    )
+
+                    check(cleanDriving.alerts.isEmpty())
+
+                    report(cleanDriving)
+
+                    for (
+                        layout in UltraThemeCatalog.Layout.entries
+                    ) {
+                        scene.set(
+                            UltraThemeRuntime.Scene(
+                                layout.id,
+                                layout.defaultPalette,
+                            )
+                        )
+
+                        val full =
+                            layout == UltraThemeCatalog.Layout.MAPS_MEDIA
+
+                        val baseline = if (full) {
+                            mapBase
+                        } else {
+                            panelBase
                         }
+
+                        val result = frame(
+                            if (full) map else panel
+                        )
+
+                        checkPhonePixels(
+                            baseline = baseline,
+                            result = result,
+                            fullMap = full,
+                            snapshot = cleanDriving,
+                            layoutName = layout.name,
+                        )
+
+                        val repeated = frame(
+                            if (full) map else panel
+                        )
+
+                        check(result.contentEquals(repeated)) {
+                            "${layout.name} 真图重复渲染结果不一致"
+                        }
+
+                        println(
+                            "${layout.name} protectedPhonePixelsUnchanged=true"
+                        )
+
+                        save(
+                            "view-${layout.name}",
+                            result,
+                        )
                     }
-                    println("${layout.name}: phonePixelsUnchanged=true")
-                    save("view-${layout.name}", result)
+
+                    scene.set(
+                        UltraThemeRuntime.Scene(
+                            UltraThemeCatalog.MAPS_MEDIA,
+                            "vibrant",
+                        )
+                    )
+
+                    val noLamps = cleanDriving.copy(
+                        lampWord1 = 1L,
+                        carBodyWord = 0,
+                    )
+
+                    report(noLamps)
+
+                    val noLampResult = frame(map)
+
+                    checkPhonePixels(
+                        baseline = mapBase,
+                        result = noLampResult,
+                        fullMap = true,
+                        snapshot = noLamps,
+                        layoutName = "MAPS_MEDIA_NO_LAMPS",
+                    )
+
+                    save(
+                        "view-MAPS_MEDIA_NO_LAMPS",
+                        noLampResult,
+                    )
+
+                    val allLamps = cleanDriving.copy(
+                        lampWord1 =
+                            (1L shl 0) or
+                                (1L shl 2) or
+                                (1L shl 3) or
+                                (1L shl 4) or
+                                (1L shl 5) or
+                                (1L shl 6) or
+                                (1L shl 7),
+                    )
+
+                    report(allLamps)
+
+                    val allLampResult = frame(map)
+
+                    checkPhonePixels(
+                        baseline = mapBase,
+                        result = allLampResult,
+                        fullMap = true,
+                        snapshot = allLamps,
+                        layoutName = "MAPS_MEDIA_ALL_LAMPS",
+                    )
+
+                    save(
+                        "view-MAPS_MEDIA_ALL_LAMPS",
+                        allLampResult,
+                    )
+
+                    report(ClusterTelemetrySnapshot())
+
+                    check(mapBase.contentEquals(frame(map))) {
+                        "所有灯语关闭后地图仍有叠层残留"
+                    }
+                } finally {
+                    panel.recycle()
+                    map.recycle()
                 }
-                panel.recycle()
-                map.recycle()
             }
+
             println("PASS: themeGauges=$gauges")
         }
     }

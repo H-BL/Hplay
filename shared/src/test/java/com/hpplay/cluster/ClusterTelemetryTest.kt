@@ -64,6 +64,10 @@ class ClusterTelemetryTest {
         val ev = hybrid.copy(powertrain = "EV", rangeKm = 400)
         assertEquals(80, ev.combinedRangeKm)
         assertNull(ev.copy(evRangeKm = null).combinedRangeKm)
+        // F510C 的 Hub 不带 powertrain 字样：油电两路都在时就是 831，不能只报其中一路。
+        val unlabeled = ClusterTelemetrySnapshot(evRangeKm = 80, fuelRangeKm = 751, fuelBars = 50, rangeKm = 80)
+        assertEquals(831, unlabeled.combinedRangeKm)
+        assertEquals(831, unlabeled.copy(powertrain = "PHEV").combinedRangeKm)
         val ordinary = ClusterTelemetrySnapshot(rangeKm = 120, evRangeKm = 80)
         assertEquals(120, ordinary.combinedRangeKm)
         assertNull(ordinary.copy(rangeKm = null).combinedRangeKm)

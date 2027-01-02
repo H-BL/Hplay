@@ -618,6 +618,11 @@ class UltraVehicleState(
         } else {
             items.mapNotNullTo(linkedSetOf<Long>()) { it.asInt() }
         }
+        // 手机注册常早于首次气候采样：订阅空调项前强制拉一次回读，否则 520/534 没有 initialValue，
+        // Apple 侧会判定该温区无值而不渲染。
+        if (subscribe && (iids.any { it in CLIMATE_READINGS } || node?.asStr() == "*")) {
+            runCatching { refreshClimate() }
+        }
         val held = ArrayList<Pair<Long, Any?>>()
         val missing = ArrayList<Pair<Long, Any?>>()
         for (iid in iids) {
@@ -632,6 +637,10 @@ class UltraVehicleState(
             }
         }
         val response = if (subscribe) "registerResponse" else "unregisterResponse"
+        // 分区渲染排查：手机实际订阅了哪些温区/风口 iid，哪些被拒（不在 values 或不可见）。
+        val climateSubs = subscribed.filter { it in 512L..600L }.sorted()
+        val climateMissing = missing.map { it.first }.filter { it in 512L..600L }.sorted()
+        log("[cpVehicle] climate subs=$climateSubs valued=${climateSubs.filter { it in values }} missing=$climateMissing")
         log("[cpVehicle] $response lane=${channel?.lane ?: "standalone"} requested=${iids.size} subscribed=${subscribed.size} " +
             "media=${subscribed.count { it == MEDIA_DISABLED || it in MEDIA_SOURCE..PLAYBACK_STATE }} " +
             "tires=${subscribed.count { it in TIRES + 2..TIRES + 20 }} hvac=${subscribed.count { it in CLIMATE_READINGS }} " +
@@ -1081,8 +1090,10 @@ class UltraVehicleState(
                         listOf(
                             car(SPEED, 0x30000046L, "speedKmh", UINT32, 0L, upTo = 300),
                             car(SPEED + 1, 0x30000047L, "speedMph", UINT32, 0L, upTo = MAX_MPH),
-                            car(SPEED + 2, 0x30000048L, "speedMaxKmh", UINT32, 300L, upTo = 300, fixed = true),
-                            car(SPEED + 3, 0x30000049L, "speedMaxMph", UINT32, MAX_MPH.toLong(), upTo = MAX_MPH, fixed = true),
+                            // F510C 电子限速 180：量程按 180 上报，原生表盘/刻度/横条才不会只用掉一半。
+                            car(SPEED + 2, 0x30000048L, "speedMaxKmh", UINT32, 180L, upTo = 300, fixed = true),
+                            // 英里量程跟随 180 km/h（112 mph），不再沿用 300 km/h 换算出的 186。
+                            car(SPEED + 3, 0x30000049L, "speedMaxMph", UINT32, 112L, upTo = MAX_MPH, fixed = true),
                             car(SECONDARY_SPEED, 0x46000002L, "showSecondarySpeed", BOOL, false),
                         ),
                     ),

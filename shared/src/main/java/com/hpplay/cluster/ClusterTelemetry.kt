@@ -138,7 +138,12 @@ data class ClusterTelemetrySnapshot(
         get() = when (powertrain?.trim()?.uppercase()) {
             "PHEV", "HEV" -> if (evRangeKm != null && fuelRangeKm != null) evRangeKm + fuelRangeKm else null
             "EV" -> evRangeKm
-            else -> rangeKm
+            // F510C 的 Hub 不一定带 powertrain 字样；油、电两路都在就按混动相加，不能拿其中一路冒充总量。
+            else -> if (isHybrid && evRangeKm != null && fuelRangeKm != null) {
+                evRangeKm + fuelRangeKm
+            } else {
+                rangeKm
+            }
         }
 
     /** Short Chinese powertrain label; null while the hub has not reported it. */
